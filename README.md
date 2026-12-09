@@ -1,0 +1,49 @@
+# Orbit: the Claude Code mod
+
+Orbit makes a Claude Code session a Solar worker. Tickets assigned to the worker in Solar are
+picked up by the session, worked in a fresh git worktree, and reported back: progress, blocking
+questions both ways, the PR and token usage. It's pull-only: the mod heartbeats every 30s and Solar
+never connects to your machine.
+
+## Install
+
+At the prompt of a Claude Code session:
+
+```
+/plugin install orbit --marketplace OBHSoftware/orbit-mod
+```
+
+Or from a shell: `claude plugin install orbit --marketplace OBHSoftware/orbit-mod`.
+
+Start the session in a clone of the repo the tickets belong to. To point at another Solar, set
+`solarUrl` in `/plugin` config (default `https://app.projectsolar.space`).
+
+## Use
+
+1. In Solar, get a pairing code (Orbit → Connect Claude Code, or `POST /api/orbit?op=pairing-code`).
+2. In Claude Code: `/orbit pair <code> [name]`. The name defaults to the machine's hostname. The token is kept in
+   the mod's store, never in the transcript.
+3. Assign a ticket to the worker in Solar. Within 30s the session claims it.
+   - **restricted** (default): you're asked "Start SOL-12?" first; anything but Start hands it back. When the work
+     is committed the agent calls `review` and stops; `git push` and `gh pr create` are blocked until someone
+     approves the diff in Solar. "Request changes" goes back to the agent as a message.
+   - **permissive**: it starts straight away and pushes without review.
+4. The model works it with five tools: `progress`, `ask` (then waits for an answer from Solar), `review`,
+   `complete` (PR URL and summary; moves the ticket to review), `release` (hands it back).
+5. While it holds a run the mod checks Solar every 3s:
+   - messages sent from Solar go into the running turn at its next step;
+   - Stop in Solar aborts the current turn;
+   - what the agent says and which tools it calls stream to Solar (paths and commands, never file contents,
+     with credentials masked).
+
+Always, during a run: merging PRs, pushes to main, master or staging, OTA updates, store submits and production deploys are refused.
+
+`/orbit park [reason]` hands the current ticket back and pauses, `/orbit pause` stops new claims,
+`/orbit resume` restarts them, `/orbit unpair` forgets the token, and `/orbit` opens the ☀ pane.
+
+## Develop
+
+```bash
+claude plugin validate .
+claude plugin test .
+```

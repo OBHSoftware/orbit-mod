@@ -1,0 +1,13 @@
+{
+  "name": "orbit",
+  "owner": {
+    "name": "Triplebolt"
+  },
+  "description": "Orbit: turn a Claude Code session into a Solar worker.",
+  "plugins": [
+    {
+      "name": "orbit",
+      "source": "./"
+    }
+  ]
+}

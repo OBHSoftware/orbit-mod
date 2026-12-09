@@ -1,0 +1,23 @@
+{
+  "name": "orbit",
+  "version": "0.2.0",
+  "description": "Orbit: this Claude Code session becomes a Solar worker. It picks up tickets assigned to it, works them in a git worktree, and reports back.",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "solarUrl": {
+      "type": "string",
+      "title": "Solar URL",
+      "description": "Where your Solar lives.",
+      "default": "https://app.projectsolar.space"
+    }
+  },
+  "author": {
+    "name": "Triplebolt"
+  },
+  "license": "UNLICENSED",
+  "network": {
+    "hosts": [
+      "app.projectsolar.space"
+    ]
+  }
+}

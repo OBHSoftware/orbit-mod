@@ -1,0 +1,267 @@
+import { expect, mock, test } from 'claude-code/testing'
+import type { On } from 'claude-code'
+
+// The engine and Solar both stand beneath the mod here: `solar` answers /api/orbit by op.
+const BAND = { plugin: 'orbit', component: 'AbovePrompt', props: { hasSurvey: false } as any } as const
+const PANE = {
+  plugin: 'orbit', component: 'Pane', requestId: 'orbit',
+  props: { title: '☀ Orbit', isFocused: false, bodyColumns: 60, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} },
+} as const
+
+const BRIEF = {
+  id: 'run-1', directive: 'Fix login', status: 'running', branch: null,
+  ticket: { id: 't1', key: 'SOL-12', title: 'Fix login', description: 'It 500s', status: 'in_progress', priority: 'high', type: 'bug' },
+  project: { id: 'p1', name: 'Solar', key: 'SOL' }, epic: null, repos: ['acme/solar'], kb: [],
+}
+
+type Proc = (argv: string[]) => { exitCode: number; stdout: string }
+function engine(on: On, solar: Record<string, (body: any) => object>, seen: { op: string; body: any }[], prompts: string[], proc?: Proc) {
+  on('command.register', () => ({ value: { command: 'orbit' } }))
+  on('tool.register', (_$, e: any) => ({ value: { tool: `mcp__orbit__${e.name}` } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.surface', () => ({ value: 'terminal' }))
+  on('session.cwd', () => ({ value: '/work' }))
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('process.run', (_$, e: any) => {
+    const r = proc?.(e.argv ?? e.command ?? e.args ?? []) ?? { exitCode: 128, stdout: '' }
+    return { value: { ...r, stderr: r.exitCode ? 'not a git repository' : '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('ui.toast', () => ({ value: undefined } as any))
+  on('session.redact', (_$, e: any) => ({ value: typeof e === 'string' ? e : e.text }))
+  ;(on as any)('tool.call', { tool: 'Bash' }, () => ({ result: { stdout: 'ran', stderr: '', interrupted: false } }))
+  on('prompt.submit', (_$, e) => { prompts.push(e.text); return { text: e.text } })
+  on('http.fetch', (_$, e: any) => {
+    const op = new URL(e.url).searchParams.get('op')!
+    const body = e.init?.body ? JSON.parse(e.init.body) : undefined
+    seen.push({ op, body })
+    const answer = solar[op]?.(body)
+    return { value: { status: answer ? 200 : 404, ok: !!answer, headers: {}, text: JSON.stringify(answer ?? { message: 'no' }) } }
+  })
+}
+
+test('unpaired: the pane says how to pair and nothing calls Solar', async ($, on) => {
+  const seen: any[] = []
+  mock.store(on, {})
+  const clock = mock.clock(on)
+  engine(on, {}, seen, [])
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await clock.advance(61_000)
+  expect(seen).toHaveLength(0)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /Not paired/ }))?.text).toMatch(/orbit pair/)
+  await ui.unmount()
+})
+
+test('permissive: a queued run is claimed, briefed as a turn, and completed through the tool', async ($, on) => {
+  const seen: { op: string; body: any }[] = []
+  const prompts: string[] = []
+  mock.store(on, { token: 'orb_test' })
+  const clock = mock.clock(on)
+  let queued = 1
+  engine(on, {
+    heartbeat: () => ({ queued, cancelRunIds: [], questions: [], startMode: 'permissive', maxConcurrent: 1 }),
+    claim: () => { queued = 0; return { run: BRIEF } },
+    step: () => ({ stepCount: 1 }),
+    complete: () => ({ status: 'completed' }),
+  }, seen, prompts)
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await clock.advance(30_000)
+
+  expect(prompts.length).toBe(1)
+  expect(prompts[0]).toMatch(/SOL-12: Fix login/)
+  expect(prompts[0]).toMatch(/not in a git repo/)
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const band = await $.ui.mount({ ...BAND, surface })
+    expect((await band.find({ type: 'Text', text: /SOL-12/ }))?.text).toMatch(/Fix login/)
+    await band.unmount()
+  }
+
+  const done = await ($.tool.call as any)({ tool: 'mcp__orbit__complete', prUrl: 'https://github.com/acme/solar/pull/7', summary: 'Fixed' } as any)
+  expect(JSON.stringify(done)).toMatch(/recorded the run as completed/)
+  const complete = seen.find(s => s.op === 'complete')!
+  expect(complete.body).toMatchObject({ runId: 'run-1', prUrl: 'https://github.com/acme/solar/pull/7', outcome: 'completed' })
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await band.find({ type: 'Text', text: /waiting for work/ }))).toBeDefined()
+  await band.unmount()
+})
+
+test('restricted: a start nobody confirms is handed back', async ($, on) => {
+  const seen: { op: string; body: any }[] = []
+  const prompts: string[] = []
+  mock.store(on, { token: 'orb_test' })
+  const clock = mock.clock(on)
+  engine(on, {
+    heartbeat: () => ({ queued: 1, cancelRunIds: [], questions: [], startMode: 'restricted', maxConcurrent: 1 }),
+    claim: () => ({ run: BRIEF }),
+    release: () => ({ status: 'queued' }),
+  }, seen, prompts)
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await clock.advance(30_000)
+  expect(prompts).toHaveLength(0)
+  expect(seen.find(s => s.op === 'release')?.body).toMatchObject({ runId: 'run-1' })
+})
+
+test('a question raised in Solar pauses the run; its answer resumes it', async ($, on) => {
+  const seen: { op: string; body: any }[] = []
+  const prompts: string[] = []
+  mock.store(on, { token: 'orb_test' })
+  const clock = mock.clock(on)
+  let q: any[] = []
+  let claimed = false
+  engine(on, {
+    heartbeat: () => ({ queued: claimed ? 0 : 1, cancelRunIds: [], questions: q, startMode: 'permissive', maxConcurrent: 1 }),
+    claim: () => { claimed = true; return { run: BRIEF } },
+    step: () => ({}),
+    question: () => ({ id: 'q1', status: 'answered', reply: 'continue' }),
+  }, seen, prompts)
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await clock.advance(30_000)
+  q = [{ id: 'q1', runId: 'run-1', question: 'Moved to In review by a rule. Continue, stop, or hand back?', status: 'awaiting_reply', reply: null }]
+  await clock.advance(30_000)
+  expect(prompts[1]).toMatch(/Stop and wait/)
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await pane.find({ type: 'Text', text: /\? Moved to In review/ }))).toBeDefined()
+  await pane.unmount()
+  q = [{ ...q[0], status: 'answered', reply: 'continue' }]
+  await clock.advance(30_000)
+  expect(prompts[2]).toMatch(/answer from Solar on SOL-12: "continue"/)
+})
+
+test('a run cancelled in Solar stops the session working on it', async ($, on) => {
+  const prompts: string[] = []
+  mock.store(on, { token: 'orb_test' })
+  const clock = mock.clock(on)
+  let cancel: string[] = []
+  let claimed = false
+  engine(on, {
+    heartbeat: () => ({ queued: claimed ? 0 : 1, cancelRunIds: cancel, questions: [], startMode: 'permissive', maxConcurrent: 1 }),
+    claim: () => { claimed = true; return { run: BRIEF } },
+    step: () => ({}),
+  }, [], prompts)
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await clock.advance(30_000)
+  cancel = ['run-1']
+  await clock.advance(30_000)
+  expect(prompts[1]).toMatch(/cancelled the run on SOL-12/)
+})
+
+// A git that works: the run gets a worktree, and diff answers for the review.
+const GIT: Proc = (argv) => {
+  const a = argv.join(' ')
+  if (a.includes('--show-toplevel')) return { exitCode: 0, stdout: '/work' }
+  if (a.includes('symbolic-ref')) return { exitCode: 0, stdout: 'origin/main' }
+  if (a.includes('rev-parse origin/main')) return { exitCode: 0, stdout: 'abc123' }
+  if (a.includes('get-url')) return { exitCode: 0, stdout: 'git@github.com:acme/solar.git' }
+  if (a.includes('diff --stat')) return { exitCode: 0, stdout: ' login.ts | 2 +-' }
+  if (a.startsWith('git diff')) return { exitCode: 0, stdout: '-old\n+new' }
+  if (a.startsWith('hostname')) return { exitCode: 0, stdout: 'sams-mbp\n' }
+  return { exitCode: 0, stdout: '' }
+}
+
+test('steering: a message from Solar goes into the running turn, a stop aborts it, and both are acked', async ($, on) => {
+  const seen: { op: string; body: any }[] = []
+  const prompts: string[] = []
+  const aborted: string[] = []
+  mock.store(on, { token: 'orb_test' })
+  const clock = mock.clock(on)
+  on('turn.abort', (_$, e: any) => { aborted.push(e.turnId); return { value: undefined } as any })
+  on('turn.start', (_$, e: any) => ({ turnId: e.turnId }))
+  let claimed = false
+  let messages: any[] = []
+  engine(on, {
+    heartbeat: () => ({ queued: claimed ? 0 : 1, cancelRunIds: [], questions: [], messages, startMode: 'permissive', maxConcurrent: 1 }),
+    claim: () => { claimed = true; return { run: BRIEF } },
+    step: () => ({}),
+  }, seen, prompts)
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await clock.advance(30_000)
+  await $.turn.start({ text: '', turnId: 'turn-9' } as any)
+  messages = [
+    { id: 'm1', runId: 'run-1', kind: 'steer', text: 'Use a 301', params: { by: 'Sam' } },
+    { id: 'm2', runId: 'run-1', kind: 'stop', text: null, params: { by: 'Sam' } },
+  ]
+  await clock.advance(3_000) // a run is active: the mod beats every 3s
+  expect(prompts[1]).toMatch(/Message from Sam in Solar about SOL-12: Use a 301/)
+  expect(aborted).toEqual(['turn-9'])
+  messages = []
+  await clock.advance(3_000)
+  expect(seen.filter(s => s.op === 'heartbeat').at(-1)!.body.ackIds).toEqual(['m1', 'm2'])
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await pane.find({ type: 'Text', text: /Sam: Use a 301/ })).toBeDefined()
+  await pane.unmount()
+})
+
+test('the live feed: what the agent says and the tools it calls reach Solar within a beat', async ($, on) => {
+  const seen: { op: string; body: any }[] = []
+  ;(on as any)('turn.step', async function* (_$: unknown, e: any) {
+    return { turnId: e.turnId, index: e.index, answer: 'Found it: the token check is inverted.', stopReason: 'tool_use', usage: null,
+      toolUses: [{ id: 'tu1', name: 'Edit', input: { file_path: 'src/login.ts', old_string: 'secret', new_string: 'x' } }] }
+  })
+  mock.store(on, { token: 'orb_test' })
+  const clock = mock.clock(on)
+  let claimed = false
+  engine(on, {
+    heartbeat: () => ({ queued: claimed ? 0 : 1, cancelRunIds: [], questions: [], messages: [], startMode: 'permissive', maxConcurrent: 1 }),
+    claim: () => { claimed = true; return { run: BRIEF } },
+    step: () => ({}),
+  }, seen, [])
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await clock.advance(30_000)
+  const stream = ($ as any).turn.step({ turnId: 't1', index: 0, model: 'm', messageCount: 1 })
+  for await (const _ of stream) { /* drain */ }
+  await clock.advance(3_000)
+  const steps = seen.filter(s => s.op === 'step').flatMap(s => s.body.steps)
+  expect(steps).toContainEqual({ action: 'say', note: 'Found it: the token check is inverted.' })
+  expect(steps).toContainEqual({ action: 'tool', params: { tool: 'Edit', summary: 'Edit src/login.ts' } })
+  expect(JSON.stringify(steps)).not.toMatch(/secret/)
+})
+
+test('restricted: pushing waits for a review approved in Solar; merging is never allowed', async ($, on) => {
+  const seen: { op: string; body: any }[] = []
+  const prompts: string[] = []
+  mock.store(on, { token: 'orb_test' })
+  const clock = mock.clock(on)
+  ;(on as any)('tool.call', { tool: 'AskUserQuestion' }, (_$: unknown, e: any) =>
+    ({ result: { questions: e.questions, answers: Object.fromEntries(e.questions.map((q: any) => [q.question, 'Start'])) } } as any))
+  let claimed = false
+  let messages: any[] = []
+  engine(on, {
+    heartbeat: () => ({ queued: claimed ? 0 : 1, cancelRunIds: [], questions: [], messages, startMode: 'restricted', maxConcurrent: 1 }),
+    claim: () => { claimed = true; return { run: BRIEF } },
+    step: () => ({}),
+    review: () => ({ stepCount: 3 }),
+  }, seen, prompts, GIT)
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await clock.advance(30_000)
+  expect(prompts[0]).toMatch(/call mcp__orbit__review/)
+
+  const early = await $.tool.call({ tool: 'Bash', command: 'git push -u origin orbit/sol-12' } as any)
+  expect(JSON.stringify(early)).toMatch(/restricted/)
+  const reviewed = await $.tool.call({ tool: 'mcp__orbit__review', summary: 'Fixed the inverted check' } as any)
+  expect(JSON.stringify(reviewed)).toMatch(/Sent to Solar for review/)
+  expect(seen.find(s => s.op === 'review')!.body).toMatchObject({ runId: 'run-1', summary: 'Fixed the inverted check', diffStat: 'login.ts | 2 +-', diff: '-old\n+new' })
+
+  messages = [{ id: 'd1', runId: 'run-1', kind: 'review_decision', text: null, params: { by: 'Sam', approve: true } }]
+  await clock.advance(3_000)
+  expect(prompts.at(-1)).toMatch(/Sam approved your work on SOL-12/)
+  const pushed = await $.tool.call({ tool: 'Bash', command: 'git push -u origin orbit/sol-12' } as any)
+  expect(JSON.stringify(pushed)).toMatch(/ran/)
+  expect(JSON.stringify(await $.tool.call({ tool: 'Bash', command: 'git push origin main' } as any))).toMatch(/never push to main/)
+  expect(JSON.stringify(await $.tool.call({ tool: 'Bash', command: 'gh pr merge 7 --squash' } as any))).toMatch(/never merge/)
+  expect(JSON.stringify(await $.tool.call({ tool: 'Bash', command: 'gh api -X PUT repos/acme/solar/pulls/7/merge' } as any))).toMatch(/never merge/)
+  for (const command of ['npm run update:production', 'eas update --branch production', 'eas submit -p ios', 'npx vercel --prod', 'vercel deploy'])
+    expect(JSON.stringify(await $.tool.call({ tool: 'Bash', command } as any))).toMatch(/never publish or deploy/)
+  expect(JSON.stringify(await $.tool.call({ tool: 'Bash', command: 'eas update:list --branch production' } as any))).toMatch(/ran/)
+})
+
+test('pairing names the worker after the machine\'s hostname', async ($, on) => {
+  const seen: { op: string; body: any }[] = []
+  mock.store(on, {})
+  mock.clock(on)
+  on('session.machine', () => ({ value: { sysname: 'Darwin', release: '25', machine: 'arm64', runtimes: [], packageManagers: [] } }))
+  engine(on, { pair: () => ({ token: 'orb_new', workerId: 'w1' }) }, seen, [], GIT)
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  const r = await $.command.run({ command: 'orbit', args: 'pair ABCD-2345' } as any)
+  expect((r as any).text).toMatch(/Paired with Solar as "sams-mbp"/)
+  expect(seen.find(s => s.op === 'pair')!.body).toMatchObject({ code: 'ABCD-2345', name: 'sams-mbp' })
+})
