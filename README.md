@@ -20,17 +20,23 @@ Start the session in a clone of the repo the tickets belong to. To point at anot
 
 ## Use
 
+Installing it changes nothing on its own: every session stays an ordinary Claude Code session until you
+switch Orbit on in it.
+
 1. In Solar, get a pairing code (Orbit → Connect Claude Code, or `POST /api/orbit?op=pairing-code`).
-2. In Claude Code: `/orbit pair <code> [name]`. The name defaults to the machine's hostname. The token is kept in
-   the mod's store, never in the transcript.
-3. Assign a ticket to the worker in Solar. Within 30s the session claims it.
+2. In Claude Code: `/orbit pair <code> [name]`. You pair once per machine. The name defaults to the machine's
+   hostname. The token is kept in the mod's store, never in the transcript. The session you pair in becomes
+   the worker.
+3. In any later session you want working tickets: `/orbit on`. `/orbit off` makes it an ordinary session again.
+   Only sessions that are on talk to Solar.
+4. Assign a ticket to the worker in Solar. Within 30s the session claims it.
    - **restricted** (default): you're asked "Start SOL-12?" first; anything but Start hands it back. When the work
      is committed the agent calls `review` and stops; `git push` and `gh pr create` are blocked until someone
      approves the diff in Solar. "Request changes" goes back to the agent as a message.
    - **permissive**: it starts straight away and pushes without review.
-4. The model works it with five tools: `progress`, `ask` (then waits for an answer from Solar), `review`,
+5. The model works it with five tools: `progress`, `ask` (then waits for an answer from Solar), `review`,
    `complete` (PR URL and summary; moves the ticket to review), `release` (hands it back).
-5. While it holds a run the mod checks Solar every 3s:
+6. While it holds a run the mod checks Solar every 3s:
    - messages sent from Solar go into the running turn at its next step;
    - Stop in Solar aborts the current turn;
    - what the agent says and which tools it calls stream to Solar (paths and commands, never file contents,
@@ -47,3 +53,7 @@ Always, during a run: merging PRs, pushes to main, master or staging, OTA update
 claude plugin validate .
 claude plugin test .
 ```
+
+## Licence
+
+Apache-2.0. See `LICENSE`. The Solar and Orbit names are not covered by it.

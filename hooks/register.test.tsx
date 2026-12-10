@@ -15,10 +15,10 @@ const BRIEF = {
 }
 
 type Proc = (argv: string[]) => { exitCode: number; stdout: string }
-function engine(on: On, solar: Record<string, (body: any) => object>, seen: { op: string; body: any }[], prompts: string[], proc?: Proc) {
+function engine(on: On, solar: Record<string, (body: any) => object>, seen: { op: string; body: any }[], prompts: string[], proc?: Proc, opened: string[] = []) {
   on('command.register', () => ({ value: { command: 'orbit' } }))
   on('tool.register', (_$, e: any) => ({ value: { tool: `mcp__orbit__${e.name}` } }))
-  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.open', (_$, e: any) => { opened.push(e.id); return { value: { isPlaced: true } } })
   on('session.surface', () => ({ value: 'terminal' }))
   on('session.cwd', () => ({ value: '/work' }))
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
@@ -52,6 +52,32 @@ test('unpaired: the pane says how to pair and nothing calls Solar', async ($, on
   await ui.unmount()
 })
 
+test('paired but not switched on: the session stays an ordinary session until /orbit on, and /orbit off stops it', async ($, on) => {
+  const seen: { op: string; body: any }[] = []
+  mock.store(on, { token: 'orb_test' })
+  const clock = mock.clock(on)
+  const opened: string[] = []
+  engine(on, { heartbeat: () => ({ name: 'sams-mbp', queued: 0, cancelRunIds: [], questions: [], messages: [], startMode: 'restricted', maxConcurrent: 1 }), claim: () => ({ run: null }) }, seen, [], undefined, opened)
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await clock.advance(61_000)
+  expect(seen).toHaveLength(0)
+  expect(opened).toHaveLength(0)
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await band.find({ type: 'Text', text: /Orbit/ })).toBeUndefined()
+  await band.unmount()
+
+  const r = await $.command.run({ command: 'orbit', args: 'on' } as any)
+  expect((r as any).text).toMatch(/this session is now a Solar worker/i)
+  await clock.advance(1_000)
+  expect(seen.some(s => s.op === 'heartbeat')).toBe(true)
+  expect(opened).toContain('orbit')
+
+  await $.command.run({ command: 'orbit', args: 'off' } as any)
+  const before = seen.length
+  await clock.advance(61_000)
+  expect(seen.length).toBe(before)
+})
+
 test('permissive: a queued run is claimed, briefed as a turn, and completed through the tool', async ($, on) => {
   const seen: { op: string; body: any }[] = []
   const prompts: string[] = []
@@ -65,6 +91,7 @@ test('permissive: a queued run is claimed, briefed as a turn, and completed thro
     complete: () => ({ status: 'completed' }),
   }, seen, prompts)
   await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'orbit', args: 'on' } as any)
   await clock.advance(30_000)
 
   expect(prompts.length).toBe(1)
@@ -96,6 +123,7 @@ test('restricted: a start nobody confirms is handed back', async ($, on) => {
     release: () => ({ status: 'queued' }),
   }, seen, prompts)
   await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'orbit', args: 'on' } as any)
   await clock.advance(30_000)
   expect(prompts).toHaveLength(0)
   expect(seen.find(s => s.op === 'release')?.body).toMatchObject({ runId: 'run-1' })
@@ -115,6 +143,7 @@ test('a question raised in Solar pauses the run; its answer resumes it', async (
     question: () => ({ id: 'q1', status: 'answered', reply: 'continue' }),
   }, seen, prompts)
   await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'orbit', args: 'on' } as any)
   await clock.advance(30_000)
   q = [{ id: 'q1', runId: 'run-1', question: 'Moved to In review by a rule. Continue, stop, or hand back?', status: 'awaiting_reply', reply: null }]
   await clock.advance(30_000)
@@ -139,6 +168,7 @@ test('a run cancelled in Solar stops the session working on it', async ($, on) =
     step: () => ({}),
   }, [], prompts)
   await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'orbit', args: 'on' } as any)
   await clock.advance(30_000)
   cancel = ['run-1']
   await clock.advance(30_000)
@@ -174,6 +204,7 @@ test('steering: a message from Solar goes into the running turn, a stop aborts i
     step: () => ({}),
   }, seen, prompts)
   await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'orbit', args: 'on' } as any)
   await clock.advance(30_000)
   await $.turn.start({ text: '', turnId: 'turn-9' } as any)
   messages = [
@@ -206,6 +237,7 @@ test('the live feed: what the agent says and the tools it calls reach Solar with
     step: () => ({}),
   }, seen, [])
   await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'orbit', args: 'on' } as any)
   await clock.advance(30_000)
   const stream = ($ as any).turn.step({ turnId: 't1', index: 0, model: 'm', messageCount: 1 })
   for await (const _ of stream) { /* drain */ }
@@ -232,6 +264,7 @@ test('restricted: pushing waits for a review approved in Solar; merging is never
     review: () => ({ stepCount: 3 }),
   }, seen, prompts, GIT)
   await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'orbit', args: 'on' } as any)
   await clock.advance(30_000)
   expect(prompts[0]).toMatch(/call mcp__orbit__review/)
 
@@ -261,6 +294,7 @@ test('pairing names the worker after the machine\'s hostname', async ($, on) => 
   on('session.machine', () => ({ value: { sysname: 'Darwin', release: '25', machine: 'arm64', runtimes: [], packageManagers: [] } }))
   engine(on, { pair: () => ({ token: 'orb_new', workerId: 'w1' }) }, seen, [], GIT)
   await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'orbit', args: 'on' } as any)
   const r = await $.command.run({ command: 'orbit', args: 'pair ABCD-2345' } as any)
   expect((r as any).text).toMatch(/Paired with Solar as "sams-mbp"/)
   expect(seen.find(s => s.op === 'pair')!.body).toMatchObject({ code: 'ABCD-2345', name: 'sams-mbp' })

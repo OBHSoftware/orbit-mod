@@ -19,6 +19,8 @@ export type OrbitRun = {
 }
 
 export type OrbitView = {
+  /** This session is a worker. Off by default: pairing is per machine, switching on is per session. */
+  isOn: boolean
   isPaired: boolean
   isOnline: boolean
   isPaused: boolean

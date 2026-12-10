@@ -8,7 +8,7 @@ import type { OrbitLog, OrbitRun, OrbitView } from '../types'
 // One ticket per session: messages go into the main conversation's turn. Spec: Solar KB "Orbit".
 
 const IDLE: OrbitView = {
-  isPaired: false, isOnline: false, isPaused: false, worker: null, queued: 0,
+  isOn: false, isPaired: false, isOnline: false, isPaused: false, worker: null, queued: 0,
   startMode: 'restricted', active: null, done: 0, error: null,
 }
 const view = atom({ plugin: 'orbit', key: 'view' } as const, IDLE, { shape: 'view-2' })
@@ -179,7 +179,8 @@ export const register: Register = (on, options) => {
     }
 
     async function beat() {
-      if (busy || !(await token().catch(() => null))) return
+      const now = await read($, view)
+      if (busy || !(now.isOn || now.active) || !(await token().catch(() => null))) return
       busy = true
       try {
         const v = await read($, view)
@@ -250,15 +251,24 @@ export const register: Register = (on, options) => {
       return 'Sent to Solar for review. Stop now and wait; the decision arrives as a new message.'
     }
 
-    await $.command.register({ name: 'orbit', description: 'Orbit: pair with Solar (/orbit pair <code>), park, pause, resume, or show the pane' })
-    for (const t of [
+    await $.command.register({ name: 'orbit', description: 'Orbit: make this session a Solar worker (/orbit on), or pair, park, pause, resume, off' })
+    let enabled = false
+    async function enable() {
+      if (enabled) return
+      enabled = true
+      for (const t of TOOLS) await $.tool.register(t)
+      void $.ui.open({ id: PANE, title: '☀ Orbit' }).catch(() => undefined)
+    }
+    const TOOLS = [
       { name: 'progress', description: 'Orbit: record a milestone on the Solar ticket you are working on. One short line.', inputSchema: { type: 'object', properties: { note: { type: 'string' } }, required: ['note'] } },
       { name: 'ask', description: 'Orbit: ask a person a blocking question on the Solar ticket. After calling it, stop and wait; the answer arrives as a new message.', inputSchema: { type: 'object', properties: { question: { type: 'string' }, context: { type: 'string' } }, required: ['question'] } },
       { name: 'review', description: 'Orbit: send your committed work to a person in Solar for review before pushing. Pass a short summary. Then stop and wait for the decision.', inputSchema: { type: 'object', properties: { summary: { type: 'string' } }, required: ['summary'] } },
       { name: 'complete', description: 'Orbit: finish the Solar run. Pass the PR URL and a short summary; outcome "failed" if you could not do it.', inputSchema: { type: 'object', properties: { prUrl: { type: 'string' }, summary: { type: 'string' }, outcome: { type: 'string', enum: ['completed', 'failed'] } }, required: ['summary'] } },
       { name: 'release', description: 'Orbit: hand the Solar ticket back to its queue without finishing it.', inputSchema: { type: 'object', properties: { reason: { type: 'string' } }, required: ['reason'] } },
-    ]) await $.tool.register(t)
-    void $.ui.open({ id: PANE, title: '☀ Orbit' }).catch(() => undefined)
+    ]
+    // A hot reload keeps $.state: a session that was on (or mid-run) stays on.
+    const first = await read($, view)
+    if (first.isOn || first.active) await enable()
     $.clock.every(FAST_MS, () => {
       beats++
       // Fast while a run is active, every 30s otherwise. A session ending mid-read rejects: ignore it.
@@ -278,12 +288,26 @@ export const register: Register = (on, options) => {
         try {
           const r = await api('pair', { code: rest[0], name, meta: { sysname: m?.sysname, hostname: host || undefined } })
           await $c.store.set('token', r.token)
-          await set(v => ({ ...v, isPaired: true, worker: name, error: null }))
+          await set(v => ({ ...v, isOn: true, isPaired: true, worker: name, error: null }))
+          await enable()
           void beat()
-          return { text: `☀ Paired with Solar as "${name}". Assign tickets to it in Solar.` }
+          return { text: `☀ Paired with Solar as "${name}", and this session is now its worker. Other sessions on this machine stay ordinary until you run /orbit on in them.` }
         } catch (err) {
           return { text: `Pairing failed: ${(err as Error).message}` }
         }
+      }
+      if (verb === 'on') {
+        if (!(await token().catch(() => null))) return { text: 'Orbit: not paired on this machine yet. In Solar: Orbit → Connect Claude Code, then /orbit pair <code>.' }
+        await set(v => ({ ...v, isOn: true, error: null }))
+        await enable()
+        void beat()
+        return { text: '☀ Orbit on: this session is now a Solar worker and will pick up tickets assigned to it. /orbit off to stop.' }
+      }
+      if (verb === 'off') {
+        const v = await read($, view)
+        if (v.active) return { text: `Orbit: this session is working ${v.active.key}. /orbit park hands it back first.` }
+        await set(x => ({ ...x, isOn: false, isOnline: false }))
+        return { text: 'Orbit off: this session is an ordinary session again. Solar shows the worker offline until a session switches it on.' }
       }
       if (verb === 'park') {
         const v = await read($, view)
@@ -303,7 +327,7 @@ export const register: Register = (on, options) => {
         return { text: 'Orbit unpaired on this machine. Revoke the worker in Solar too.' }
       }
       await $c.ui.open({ id: PANE, title: '☀ Orbit' })
-      return { text: 'Orbit: /orbit pair <code> [name] · /orbit park [reason] · /orbit pause · /orbit resume · /orbit unpair' }
+      return { text: 'Orbit: /orbit on · /orbit off · /orbit pair <code> [name] · /orbit park [reason] · /orbit pause · /orbit resume · /orbit unpair' }
     })
 
     on('tool.call', { tool: 'mcp__orbit__progress' }, async (_$, t: any) => {
@@ -382,7 +406,7 @@ export const register: Register = (on, options) => {
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const v = await read($, view)
-    if (e.props.hasSurvey || !v.isPaired) return next(e)
+    if (e.props.hasSurvey || !v.isPaired || !(v.isOn || v.active)) return next(e)
     const { Box, Text } = $.ui.resolve(e)
     const a = v.active
     if (!a) {
@@ -425,6 +449,7 @@ export const register: Register = (on, options) => {
     const details = (
       <Box flexDirection="column" paddingTop={1}>
         {!v.isPaired && <Text>Not paired. In Solar: Orbit → Connect Claude Code, then /orbit pair &lt;code&gt;</Text>}
+        {v.isPaired && !v.isOn && !a && <Text>Off in this session. /orbit on makes it a Solar worker.</Text>}
         {v.isPaired && <Text bold color="yellow">☀ {v.worker ?? 'Orbit worker'}</Text>}
         {v.isPaired && <Text dimColor>{v.isOnline ? '● online' : '○ offline'}{v.isPaused ? ' · paused' : ''} · {v.startMode} · {v.queued} queued · {v.done} done</Text>}
         {v.isPaired && !a && <Text dimColor>{v.isPaused ? 'Paused. /orbit resume to take work.' : 'Waiting for a ticket from Solar.'}</Text>}
