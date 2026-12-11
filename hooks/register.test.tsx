@@ -339,6 +339,34 @@ test('a reload that lost the view takes the run back silently and sends the step
   await band.unmount()
 })
 
+test('a reload that kept the view keeps the stored run, so a crash after it can still resume', async ($, on) => {
+  // A hot reload keeps $.state (the view, with its active run) but starts the module's variables over.
+  // These two hooks stand in for the engine's kept state.
+  let kept: any = { shape: 'view-2', value: { isOn: true, isPaired: true, isOnline: true, isPaused: false, worker: null, queued: 0, startMode: 'permissive', active: HELD_RUN, done: 0, error: null } }
+  let version = 1
+  ;(on as any)('state.get', { plugin: 'orbit', key: 'view' }, () => ({ value: { value: kept, version } }))
+  ;(on as any)('state.set', { plugin: 'orbit', key: 'view' }, (_$: unknown, e: any) => { kept = e.value; version++; return { value: { version } } })
+  ;(on as any)('turn.step', async function* (_$: unknown, e: any) {
+    return { turnId: e.turnId, index: e.index, answer: 'Still on it', stopReason: 'end_turn', usage: null, toolUses: [] }
+  })
+  const written = memStore(on, held('s1'))
+  on('session.id', () => ({ value: 's1' }))
+  const clock = mock.clock(on)
+  const seen: { op: string; body: any }[] = []
+  engine(on, { heartbeat: () => HB, step: () => ({ stepCount: 5 }) }, seen, [])
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await clock.advance(4_000)
+  expect(seen.some(s => s.op === 'heartbeat' && s.body.activeRunIds?.includes('run-1'))).toBe(true)
+  expect(seen.some(s => s.op === 'claim')).toBe(false)
+  for await (const _ of ($ as any).turn.step({ turnId: 't1', index: 0, model: 'm', messageCount: 1 })) { /* drain */ }
+  await clock.advance(4_000)
+
+  const rec = written['run:/work'] as any
+  expect(rec?.run?.key).toBe('SOL-12')
+  expect(rec?.brief?.ticket?.key).toBe('SOL-12')
+  expect(rec.run.log.map((l: any) => l.text)).not.toContain('resumed') // the kept view, not resume()
+})
+
 test('a new session in the folder asks, then resumes with the brief and where it was', async ($, on) => {
   const seen: { op: string; body: any }[] = []
   const prompts: string[] = []

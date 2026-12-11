@@ -78,6 +78,7 @@ export const register: Register = (on, options) => {
     /** Mirror the held run into $.store (or clear it), only when something changed. */
     async function persist() {
       const v = await read($, view)
+      if (v.active && !heldBrief) return // a run whose brief this load never had: leave its record alone
       const rec: Held | null = v.active && heldBrief ? { run: v.active, brief: heldBrief, startMode: heldMode, sessionId: sid, outbox } : null
       const s = JSON.stringify(rec)
       if (s === saved) return
@@ -336,6 +337,16 @@ export const register: Register = (on, options) => {
     ]
     // A hot reload keeps $.state: a session that was on (or mid-run) stays on.
     const first = await read($, view)
+    // ...but not the module's variables: take the brief and unsent steps back from the store, or the
+    // next persist() would see no brief and delete the record a later crash needs to resume.
+    if (first.active) {
+      const rec = (await $.store.get(runKey).catch(() => undefined)) as Held | undefined
+      if (rec?.run?.runId === first.active.runId) {
+        heldBrief = rec.brief
+        heldMode = rec.startMode
+        outbox = [...(rec.outbox ?? []), ...outbox]
+      }
+    }
     if (first.isOn || first.active) await enable()
     if (!first.active) void resume().catch(() => undefined)
     $.clock.every(FAST_MS, () => {
