@@ -41,6 +41,14 @@ switch Orbit on in it.
    - Stop in Solar aborts the current turn;
    - what the agent says and which tools it calls stream to Solar (paths and commands, never file contents,
      with credentials masked).
+7. A run survives the session. The mod keeps the run it holds, with any steps Solar hasn't received yet,
+   in its store for that folder:
+   - after a reload it carries on silently;
+   - a new session in the same folder asks "Resume SOL-12?". If you say yes, the agent gets the brief and
+     the last few things that happened.
+
+   Solar puts a run back in the worker's queue when no session has checked in for it for 3 minutes. When it
+   is claimed again, the existing worktree and its commits are reused.
 
 Always, during a run: merging PRs, pushes to main, master or staging, OTA updates, store submits and production deploys are refused.
 

@@ -17,6 +17,7 @@ const PANE = 'orbit'
 const FAST_MS = 3_000
 const IDLE_EVERY = 10 // beats: 10 × 3s = 30s while idle
 const LOG_KEEP = 6
+const OUTBOX_MAX = 500 // feed steps held while Solar is unreachable; the oldest tool lines go first
 
 type Brief = {
   id: string; directive: string
@@ -28,6 +29,8 @@ type Brief = {
 type Question = { id: string; runId: string; question: string; status: string; reply: string | null }
 type Message = { id: string; runId: string; kind: 'steer' | 'stop' | 'review_decision'; text: string | null; params: { by?: string; approve?: boolean } }
 type Step = { action: string; note?: string; params?: Record<string, unknown> }
+/** What $.store keeps per folder while a run is held, so a reload or a new session can pick it up (SOL-100). */
+type Held = { run: OrbitRun; brief: Brief; startMode: string; sessionId: string; outbox: Step[] }
 
 /** One line for the feed: what a tool call touched, never file contents. */
 function summarize(name: string, input: any, worktree?: string | null): string {
@@ -53,6 +56,12 @@ export const register: Register = (on, options) => {
   let heldTurn: string | null = null // the main loop's running turn, for Stop
   let outbox: Step[] = [] // feed steps waiting to be sent
   let acks: string[] = [] // Solar messages handled, acked on the next heartbeat
+  let pending: string | null = null // a run claimed or being resumed, not yet active
+  let heldBrief: Brief | null = null
+  let heldMode = 'restricted'
+  const trim = () => {
+    while (outbox.length > OUTBOX_MAX) { const i = outbox.findIndex(s => s.action === 'tool'); outbox.splice(i < 0 ? 0 : i, 1) }
+  }
 
   on('turn.start', async (_$, e, next) => {
     if (e.agentId === undefined) heldTurn = e.turnId
@@ -63,6 +72,18 @@ export const register: Register = (on, options) => {
     const set = (fn: (v: OrbitView) => OrbitView) => update($, view, fn)
     const setRun = (fn: (a: OrbitRun) => OrbitRun) => set(v => ({ ...v, active: v.active && fn(v.active) }))
     const token = async () => ((await $.store.get('token')) as string | undefined) ?? null
+    const runKey = `run:${await $.session.cwd()}`
+    const sid = await $.session.id().catch(() => '')
+    let saved = ''
+    /** Mirror the held run into $.store (or clear it), only when something changed. */
+    async function persist() {
+      const v = await read($, view)
+      const rec: Held | null = v.active && heldBrief ? { run: v.active, brief: heldBrief, startMode: heldMode, sessionId: sid, outbox } : null
+      const s = JSON.stringify(rec)
+      if (s === saved) return
+      saved = s
+      await (rec ? $.store.set(runKey, rec) : $.store.delete(runKey))
+    }
 
     async function api(op: string, body?: object, method = 'POST', query = '') {
       const t = await token()
@@ -91,6 +112,10 @@ export const register: Register = (on, options) => {
       const head = await git(['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], root).catch(() => 'HEAD')
       const branch = `orbit/${key.toLowerCase()}`
       const path = `${root}-orbit-${key.toLowerCase()}`
+      // A run that comes back (requeued, resumed) keeps its worktree and commits rather than starting over.
+      if (await git(['rev-parse', '--is-inside-work-tree'], path).then(() => true, () => false)) {
+        return { path, branch, base: await git(['merge-base', head, 'HEAD'], path).catch(() => null), origin: await git(['remote', 'get-url', 'origin'], path).catch(() => '') }
+      }
       await git(['worktree', 'add', '-B', branch, path, head], root)
       return {
         path, branch,
@@ -148,9 +173,49 @@ export const register: Register = (on, options) => {
       }
       usage = {}
       outbox = []
+      heldBrief = b
+      heldMode = startMode
       await set(v => ({ ...v, active }))
+      await persist()
       await api('step', { runId: b.id, steps: [{ action: 'start', note: wt ? `worktree ${wt.branch}` : 'no worktree' }] }).catch(() => undefined)
       await $.prompt.submit({ text: promptFor(b, wt, startMode) })
+    }
+
+    /**
+     * A run this folder held when the session closed, crashed or reloaded (SOL-100). The same session
+     * (a reload) takes it back silently; a new session asks first, then gets the brief and where it was.
+     */
+    async function resume() {
+      const rec = (await $.store.get(runKey)) as Held | undefined
+      if (!rec?.run || !(await token())) return
+      const same = !!sid && rec.sessionId === sid
+      if (!same) {
+        const pick = await $.ui.ask(`Orbit: ${rec.run.key} "${rec.run.title}" was in progress in this folder. Resume it in this session?`, ['Resume', 'Not here']).catch(() => 'Not here')
+        if (pick !== 'Resume') return
+      }
+      pending = rec.run.runId
+      try {
+        const hb = await api('heartbeat', { activeRunIds: [rec.run.runId] })
+        if (hb.cancelRunIds?.includes(rec.run.runId)) {
+          await $.store.delete(runKey)
+          $.ui.toast(`Orbit: ${rec.run.key} was cancelled or handed elsewhere while this session was away`)
+          return
+        }
+        heldBrief = rec.brief
+        heldMode = rec.startMode
+        outbox = [...(rec.outbox ?? []), ...outbox]
+        await set(v => ({ ...v, isOn: true, isPaired: true, isOnline: true, error: null, active: withLog(rec.run, 'note', 'resumed') }))
+        await enable()
+        await persist()
+        if (!same) {
+          const path = rec.run.worktree
+          const wt = path ? { path, branch: `orbit/${rec.run.key.toLowerCase()}`, origin: await git(['remote', 'get-url', 'origin'], path).catch(() => '') } : null
+          const where = rec.run.log.map(l => `- ${l.text}`).join('\n')
+          await $.prompt.submit({ text: `☀ Orbit: resuming ${rec.run.key} after the session restarted. The last things that happened:\n${where}\nCheck the worktree's git status and log, then carry on.\n\n${promptFor(rec.brief, wt, rec.startMode)}` })
+        }
+      } finally {
+        pending = null
+      }
     }
 
     /** Solar's messages for the active run: steer, stop, review decisions. Each is acked once handled. */
@@ -192,7 +257,7 @@ export const register: Register = (on, options) => {
         const sent = acks.splice(0)
         const hb = await api('heartbeat', {
           meta: { surface: await $.session.surface(), cwd: await $.session.cwd() },
-          activeRunIds: active ? [active.runId] : [],
+          activeRunIds: active ? [active.runId] : pending ? [pending] : [],
           ackIds: sent,
         }).catch((err) => { acks.unshift(...sent); throw err })
         await set(x => ({ ...x, isPaired: true, isOnline: true, worker: hb.name ?? x.worker, queued: hb.queued, startMode: hb.startMode, error: null }))
@@ -218,13 +283,15 @@ export const register: Register = (on, options) => {
           }
           return
         }
-        if (!active && !v.isPaused && hb.queued > 0) {
+        if (!active && !pending && !v.isPaused && hb.queued > 0) {
           const { run } = await api('claim')
-          if (run) await start(run, hb.startMode)
+          // Not awaited: a restricted "Start?" can wait on a person while the beat keeps the lease alive.
+          if (run) { pending = run.id; void start(run, hb.startMode).catch(() => undefined).finally(() => { pending = null }) }
         }
       } catch (err) {
         await set(x => ({ ...x, isOnline: false, error: (err as Error).message.slice(0, 200) })).catch(() => undefined)
       } finally {
+        await persist().catch(() => undefined)
         busy = false
       }
     }
@@ -235,6 +302,7 @@ export const register: Register = (on, options) => {
       if (outbox.length) await api('step', { runId: v.active.runId, steps: outbox.splice(0, 200) }).catch(() => undefined)
       const r = await api('complete', { runId: v.active.runId, ...body, usage })
       await set(x => ({ ...x, active: null, done: x.done + 1 }))
+      await persist()
       return `Solar recorded the run as ${r.status}.`
     }
 
@@ -269,6 +337,7 @@ export const register: Register = (on, options) => {
     // A hot reload keeps $.state: a session that was on (or mid-run) stays on.
     const first = await read($, view)
     if (first.isOn || first.active) await enable()
+    if (!first.active) void resume().catch(() => undefined)
     $.clock.every(FAST_MS, () => {
       beats++
       // Fast while a run is active, every 30s otherwise. A session ending mid-read rejects: ignore it.
@@ -315,6 +384,7 @@ export const register: Register = (on, options) => {
         if (heldTurn) await $c.turn.abort({ turnId: heldTurn }).catch(() => undefined)
         await api('release', { runId: v.active.runId, reason: rest.join(' ') || 'parked in Claude Code' })
         await set(x => ({ ...x, active: null, isPaused: true }))
+        await persist()
         return { text: `Orbit: ${v.active.key} handed back to Solar, and Orbit is paused (/orbit resume to take work again).` }
       }
       if (verb === 'pause' || verb === 'resume') {
@@ -324,6 +394,7 @@ export const register: Register = (on, options) => {
       if (verb === 'unpair') {
         await $c.store.delete('token')
         await set(() => IDLE)
+        await persist()
         return { text: 'Orbit unpaired on this machine. Revoke the worker in Solar too.' }
       }
       await $c.ui.open({ id: PANE, title: '☀ Orbit' })
@@ -353,6 +424,7 @@ export const register: Register = (on, options) => {
       if (!v.active) return { result: 'No Orbit run in progress.' }
       await api('release', { runId: v.active.runId, reason: t.reason })
       await set(x => ({ ...x, active: null }))
+      await persist()
       return { result: 'Handed back to the Solar queue.' }
     }).catch(unreachable)
 
@@ -391,6 +463,7 @@ export const register: Register = (on, options) => {
       outbox.push({ action: 'tool', params: { tool: u.name, summary: line } })
       lines.push({ kind: 'tool', text: line })
     }
+    trim()
     if (lines.length) await update($, view, v => ({ ...v, active: v.active && lines.reduce((a, l) => withLog(l.kind === 'tool' ? { ...a, steps: a.steps + 1 } : a, l.kind, l.text), v.active) })).catch(() => undefined)
     return r
   })

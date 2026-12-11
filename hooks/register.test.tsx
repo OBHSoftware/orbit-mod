@@ -299,3 +299,104 @@ test('pairing names the worker after the machine\'s hostname', async ($, on) => 
   expect((r as any).text).toMatch(/Paired with Solar as "sams-mbp"/)
   expect(seen.find(s => s.op === 'pair')!.body).toMatchObject({ code: 'ABCD-2345', name: 'sams-mbp' })
 })
+
+// SOL-100: a run survives a reload, a crash or a new session in the same folder.
+const HELD_RUN = {
+  runId: 'run-1', key: 'SOL-12', title: 'Fix login', startedAt: 0, worktree: null, base: null, steps: 4, status: 'running',
+  prUrl: null, question: null, review: 'none', log: [{ kind: 'tool', text: 'Edit src/login.ts' }, { kind: 'say', text: 'Login fixed, adding a test' }],
+}
+const held = (sessionId: string, outbox: object[] = []) => ({
+  token: 'orb_test',
+  'run:/work': { run: HELD_RUN, brief: BRIEF, startMode: 'permissive', sessionId, outbox },
+})
+/** An in-memory store the test can read back (mock.store can't be inspected). */
+function memStore(on: On, entries: Record<string, unknown>) {
+  const m: Record<string, unknown> = { ...entries }
+  on('store.get', (_$, e: any) => ({ value: m[e.key] } as any))
+  on('store.set', (_$, e: any) => { m[e.key] = e.value; return { value: undefined } as any })
+  on('store.delete', (_$, e: any) => { delete m[e.key]; return { value: undefined } as any })
+  on('store.keys', () => ({ value: Object.keys(m) } as any))
+  return m
+}
+const HB = { name: 'sams-mbp', queued: 0, cancelRunIds: [] as string[], questions: [], messages: [], startMode: 'permissive', maxConcurrent: 1 }
+
+test('a reload that lost the view takes the run back silently and sends the steps it was holding', async ($, on) => {
+  const seen: { op: string; body: any }[] = []
+  const prompts: string[] = []
+  mock.store(on, held('s1', [{ action: 'say', note: 'held through the reload' }]))
+  on('session.id', () => ({ value: 's1' }))
+  const clock = mock.clock(on)
+  engine(on, { heartbeat: () => HB, step: () => ({ stepCount: 5 }) }, seen, prompts)
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await clock.advance(4_000)
+
+  expect(seen.some(s => s.op === 'heartbeat' && s.body.activeRunIds?.includes('run-1'))).toBe(true)
+  expect(seen.find(s => s.op === 'step')?.body.steps).toEqual([{ action: 'say', note: 'held through the reload' }])
+  expect(seen.some(s => s.op === 'claim')).toBe(false)
+  expect(prompts).toHaveLength(0) // the conversation is still there: nothing to re-brief
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await band.find({ type: 'Text', text: /SOL-12/ }))?.text).toMatch(/Fix login/)
+  await band.unmount()
+})
+
+test('a new session in the folder asks, then resumes with the brief and where it was', async ($, on) => {
+  const seen: { op: string; body: any }[] = []
+  const prompts: string[] = []
+  const written = memStore(on, held('old-session'))
+  on('session.id', () => ({ value: 'new-session' }))
+  const asked: string[] = []
+  ;(on as any)('tool.call', { tool: 'AskUserQuestion' }, (_$: unknown, e: any) => {
+    const q = e.questions[0].question
+    asked.push(q)
+    return { result: { questions: e.questions, answers: { [q]: 'Resume' } } }
+  })
+  const clock = mock.clock(on)
+  engine(on, { heartbeat: () => HB }, seen, prompts)
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await clock.advance(4_000)
+
+  expect(asked.join()).toMatch(/SOL-12/)
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]).toMatch(/resuming SOL-12/)
+  expect(prompts[0]).toMatch(/Login fixed, adding a test/)
+  expect(prompts[0]).toMatch(/# SOL-12: Fix login/)
+  expect((written['run:/work'] as any)?.sessionId).toBe('new-session')
+})
+
+test('a run cancelled in Solar while the session was away is dropped, not resumed', async ($, on) => {
+  const seen: { op: string; body: any }[] = []
+  const prompts: string[] = []
+  const written = memStore(on, held('s1'))
+  on('session.id', () => ({ value: 's1' }))
+  const clock = mock.clock(on)
+  engine(on, { heartbeat: () => ({ ...HB, cancelRunIds: ['run-1'] }) }, seen, prompts)
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await clock.advance(4_000)
+
+  expect(prompts).toHaveLength(0)
+  expect(written['run:/work']).toBeUndefined()
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await band.find({ type: 'Text', text: /SOL-12/ })).toBeUndefined()
+  await band.unmount()
+})
+
+test('steps made while Solar is unreachable are kept in the store until it answers', async ($, on) => {
+  const seen: { op: string; body: any }[] = []
+  ;(on as any)('turn.step', async function* (_$: unknown, e: any) {
+    return { turnId: e.turnId, index: e.index, answer: 'Working on the test now', stopReason: 'end_turn', usage: null, toolUses: [] }
+  })
+  const written = memStore(on, held('s1'))
+  on('session.id', () => ({ value: 's1' }))
+  const clock = mock.clock(on)
+  let up = true
+  engine(on, { heartbeat: () => up ? HB : undefined as any, step: () => up ? { stepCount: 1 } : undefined as any }, seen, [])
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await clock.advance(4_000)
+  up = false
+  for await (const _ of ($ as any).turn.step({ turnId: 't1', index: 0, model: 'm', messageCount: 1 })) { /* drain */ }
+  await clock.advance(6_000)
+  expect((written['run:/work'] as any).outbox.map((s: any) => s.note)).toContain('Working on the test now')
+  up = true
+  await clock.advance(4_000)
+  expect(seen.filter(s => s.op === 'step').flatMap(s => s.body.steps).map((s: any) => s.note)).toContain('Working on the test now')
+})
