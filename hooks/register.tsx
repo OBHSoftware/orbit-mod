@@ -33,7 +33,7 @@ type Question = { id: string; runId: string; question: string; status: string; r
 type Message = { id: string; runId: string; kind: 'steer' | 'stop' | 'review_decision'; text: string | null; params: { by?: string; approve?: boolean } }
 type Step = { action: string; note?: string; params?: Record<string, unknown> }
 /** A message in one of the worker's Solar rooms, from the heartbeat (T18). */
-type RoomMsg = { id: string; roomId: string; roomName: string; kind: 'message' | 'system'; authorType: 'user' | 'runner' | 'system'; authorName: string | null; body: string; mentioned: boolean; createdAt: string }
+type RoomMsg = { id: string; roomId: string; roomName: string; kind: 'message' | 'system'; authorType: 'user' | 'runner' | 'system'; authorName: string | null; body: string; mentioned: boolean; createdAt: string; replyTo?: string | null }
 /** What $.store keeps per folder while a run is held, so a reload or a new session can pick it up (SOL-100). */
 type Held = { run: OrbitRun; brief: Brief; startMode: string; sessionId: string; outbox: Step[] }
 
@@ -279,7 +279,7 @@ export const register: Register = (on, options) => {
           text: [
             `☀ ${who} mentioned you in #${m.roomName}, a Solar room: "${m.body}"`,
             recent.length ? `Also said in your rooms:\n${recent.join('\n')}` : '',
-            `Do what it asks if it's for you. Reply in the room with mcp__orbit__room_post (room "${m.roomName}") only if a reply is useful.`,
+            `Do what it asks if it's for you. Reply in the room with mcp__orbit__room_post (room "${m.roomName}"${m.replyTo ? `, replyTo "${m.replyTo}" to answer in its thread` : ''}) only if a reply is useful.`,
           ].filter(Boolean).join('\n\n'),
           wait: false,
         } as any)
@@ -368,7 +368,7 @@ export const register: Register = (on, options) => {
     const room = { type: 'string', description: 'Room name, e.g. "orbit" or "solar" (list_rooms shows them)' }
     const ROOM_TOOLS = [
       { name: 'room_post', description: 'Orbit rooms: post in a Solar room shared with people and other Claude Code workers. @name mentions someone, and a mentioned worker acts on it. Post for hand-offs, contract or schema changes, blockers in another worker\'s area, and replies to a mention. Don\'t post status chatter, and don\'t @mention other workers to give them work unless a person asked you to. If Solar says "waiting for a human", stop posting and wait.',
-        inputSchema: { type: 'object', properties: { room, body: { type: 'string' } }, required: ['room', 'body'] } },
+        inputSchema: { type: 'object', properties: { room, body: { type: 'string' }, replyTo: { type: 'string', description: 'Message id to reply to in its thread (when you were mentioned in a thread)' } }, required: ['room', 'body'] } },
       { name: 'room_read', description: 'Orbit rooms: the latest messages in a Solar room.', inputSchema: { type: 'object', properties: { room, limit: { type: 'number' } }, required: ['room'] } },
       { name: 'list_rooms', description: 'Orbit rooms: the Solar rooms this worker is in, with unread counts.', inputSchema: { type: 'object', properties: {} } },
       { name: 'who_is_here', description: 'Orbit rooms: who is in a Solar room (people and workers), who is online, and what each worker is working on.', inputSchema: { type: 'object', properties: { room }, required: ['room'] } },
@@ -507,7 +507,7 @@ export const register: Register = (on, options) => {
     const said = (e: unknown) => ({ result: (e as Error).message })
     on('tool.call', { tool: 'mcp__orbit__room_post' }, async (_$, t: any) => {
       try {
-        const r = await api('room.post', { roomId: await roomId(t.room), body: String(t.body ?? '') })
+        const r = await api('room.post', { roomId: await roomId(t.room), body: String(t.body ?? ''), ...(t.replyTo ? { replyTo: String(t.replyTo) } : {}) })
         await update($, roomlog, l => [...l, { room: String(t.room).replace(/^#/, ''), who: 'you', text: String(t.body).replace(/\s+/g, ' ').slice(0, 200), mention: false }].slice(-ROOM_KEEP))
         return { result: `Posted in #${String(t.room).replace(/^#/, '')}${r.mentions?.length ? ` (mentioned ${r.mentions.length})` : ''}.` }
       } catch (e) { return said(e) }
