@@ -424,10 +424,11 @@ export const register: Register = (on, options) => {
         try {
           const r = await api('pair', { code: rest[0], name, meta: { sysname: m?.sysname, hostname: host || undefined } })
           await $c.store.set('token', r.token)
-          await set(v => ({ ...v, isOn: true, isPaired: true, worker: name, error: null }))
+          const named = typeof r.name === 'string' && r.name ? r.name : name // Solar may suffix a taken name ("-2")
+          await set(v => ({ ...v, isOn: true, isPaired: true, worker: named, error: null }))
           await enable()
           void beat()
-          return { text: `☀ Paired with Solar as "${name}", and this session is now its worker. Other sessions on this machine stay ordinary until you run /orbit on in them.` }
+          return { text: `☀ Paired with Solar as "${named}", and this session is now its worker. Other sessions on this machine stay ordinary until you run /orbit on in them.` }
         } catch (err) {
           return { text: `Pairing failed: ${(err as Error).message}` }
         }

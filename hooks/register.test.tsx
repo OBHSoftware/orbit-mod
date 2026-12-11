@@ -300,6 +300,18 @@ test('pairing names the worker after the machine\'s hostname', async ($, on) => 
   expect(seen.find(s => s.op === 'pair')!.body).toMatchObject({ code: 'ABCD-2345', name: 'sams-mbp' })
 })
 
+test('pairing shows the name Solar assigned when the hostname was already taken', async ($, on) => {
+  const seen: { op: string; body: any }[] = []
+  mock.store(on, {})
+  mock.clock(on)
+  on('session.machine', () => ({ value: { sysname: 'Darwin', release: '25', machine: 'arm64', runtimes: [], packageManagers: [] } }))
+  engine(on, { pair: () => ({ token: 'orb_new', workerId: 'w2', name: 'sams-mbp-2' }) }, seen, [], GIT)
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  const r = await $.command.run({ command: 'orbit', args: 'pair ABCD-2345' } as any)
+  expect(seen.find(s => s.op === 'pair')!.body).toMatchObject({ name: 'sams-mbp' })
+  expect((r as any).text).toMatch(/Paired with Solar as "sams-mbp-2"/)
+})
+
 // SOL-100: a run survives a reload, a crash or a new session in the same folder.
 const HELD_RUN = {
   runId: 'run-1', key: 'SOL-12', title: 'Fix login', startedAt: 0, worktree: null, base: null, steps: 4, status: 'running',
