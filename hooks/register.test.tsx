@@ -428,3 +428,76 @@ test('steps made while Solar is unreachable are kept in the store until it answe
   await clock.advance(4_000)
   expect(seen.filter(s => s.op === 'step').flatMap(s => s.body.steps).map((s: any) => s.note)).toContain('Working on the test now')
 })
+
+// Orbit rooms (T18): room messages ride the heartbeat. A mention wakes the worker; anything else is context only.
+const roomMsg = (id: string, body: string, mentioned: boolean, who = 'Ethan') =>
+  ({ id, roomId: 'r1', roomName: 'orbit', kind: 'message', authorType: 'user', authorName: who, body, mentioned, createdAt: '2026-12-11T10:00:00Z' })
+
+test('rooms: a mention wakes the worker once, other messages only ride along with the next prompt, and all are acked', async ($, on) => {
+  const seen: { op: string; body: any }[] = []
+  const prompts: string[] = []
+  mock.store(on, { token: 'orb_test' })
+  const clock = mock.clock(on)
+  let rooms: any[] = [roomMsg('7', 'Morning all, staging is green', false)]
+  engine(on, {
+    heartbeat: () => ({ name: 'mac-studio', queued: 0, cancelRunIds: [], questions: [], messages: [], rooms, startMode: 'restricted', maxConcurrent: 1 }),
+  }, seen, prompts)
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'orbit', args: 'on' } as any)
+  await clock.advance(1_000)
+  expect(prompts).toHaveLength(0) // nobody mentioned it: no turn starts
+
+  rooms = [roomMsg('7', 'Morning all, staging is green', false), roomMsg('8', '@mac-studio take SOL-125', true)] // 7 redelivered (not acked yet)
+  await clock.advance(30_000)
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]).toMatch(/Ethan mentioned you in #orbit, a Solar room: "@mac-studio take SOL-125"/)
+  expect(prompts[0]).toMatch(/Also said in your rooms:\n#orbit Ethan: Morning all, staging is green/)
+  expect(seen.filter(s => s.op === 'heartbeat').at(-1)!.body.roomAckIds).toEqual(['7'])
+
+  await clock.advance(30_000) // redelivered again before the ack landed: still seen once
+  expect(prompts).toHaveLength(1)
+  expect(seen.filter(s => s.op === 'heartbeat').at(-1)!.body.roomAckIds).toEqual(['7', '8'])
+
+  rooms = [roomMsg('9', 'FYI the migration is merged', false, 'Sam')]
+  await clock.advance(30_000)
+  await $.prompt.submit({ text: 'what next?' } as any)
+  expect(prompts.at(-1)).toBe('what next?\n\n(☀ Meanwhile in your Solar rooms:\n#orbit Sam: FYI the migration is merged)')
+  await $.prompt.submit({ text: 'and now?' } as any)
+  expect(prompts.at(-1)).toBe('and now?') // context is used once
+
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await pane.find({ type: 'Text', text: /#orbit Ethan: @mac-studio take SOL-125/ })).toBeDefined()
+  await pane.unmount()
+})
+
+test('rooms: the tools post by room name, and a loop-guard refusal comes back to the model as the result', async ($, on) => {
+  const seen: { op: string; body: any }[] = []
+  mock.store(on, { token: 'orb_test' })
+  const clock = mock.clock(on)
+  let refuse = false
+  engine(on, {
+    heartbeat: () => ({ name: 'mac-studio', queued: 0, cancelRunIds: [], questions: [], messages: [], rooms: [], startMode: 'restricted', maxConcurrent: 1 }),
+    'room.list': () => [{ id: 'r1', name: 'orbit', projectName: null, unread: 2 }, { id: 'r2', name: 'solar', projectName: 'Solar', unread: 0 }],
+    'room.post': () => (refuse ? undefined as any : { id: '10', hop: 1, mentions: [{ type: 'runner', id: 'w2' }] }),
+    'room.members': () => [{ type: 'user', name: 'Ethan', role: 'admin' }, { type: 'runner', name: 'laptop', online: true, task: { ticketKey: 'SOL-119', label: 'Spike' } }],
+    task: () => ({ ok: true }),
+  }, seen, [])
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'orbit', args: 'on' } as any)
+  await clock.advance(1_000)
+
+  const listed = await ($.tool.call as any)({ tool: 'mcp__orbit__list_rooms' })
+  expect(JSON.stringify(listed)).toMatch(/#orbit \(organisation\) · 2 unread/)
+  const posted = await ($.tool.call as any)({ tool: 'mcp__orbit__room_post', room: '#solar', body: '@laptop migration adds orbit_rooms' })
+  expect(JSON.stringify(posted)).toMatch(/Posted in #solar \(mentioned 1\)/)
+  expect(seen.find(s => s.op === 'room.post')!.body).toEqual({ roomId: 'r2', body: '@laptop migration adds orbit_rooms' })
+  const who = await ($.tool.call as any)({ tool: 'mcp__orbit__who_is_here', room: 'solar' })
+  expect(JSON.stringify(who)).toMatch(/laptop \(worker, online, on SOL-119 Spike\)/)
+  const nope = await ($.tool.call as any)({ tool: 'mcp__orbit__room_post', room: 'nowhere', body: 'hi' })
+  expect(JSON.stringify(nope)).toMatch(/No room \\"nowhere\\". Rooms: #orbit, #solar/)
+  refuse = true
+  const refused = await ($.tool.call as any)({ tool: 'mcp__orbit__room_post', room: 'orbit', body: 'again' })
+  expect(JSON.stringify(refused)).toMatch(/no/) // Solar's refusal message reaches the model, not a crash
+  await ($.tool.call as any)({ tool: 'mcp__orbit__set_task', text: 'watching staging' })
+  expect(seen.find(s => s.op === 'task')!.body).toEqual({ text: 'watching staging' })
+})

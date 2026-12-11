@@ -32,8 +32,11 @@ export type OrbitView = {
   error: string | null
 }
 
+/** A line heard in one of the worker's Solar rooms (T18), newest last. */
+export type OrbitRoomLine = { room: string; who: string; text: string; mention: boolean }
+
 declare module 'claude-code' {
   interface PluginState {
-    orbit: { view: Shaped<OrbitView>; tick: number }
+    orbit: { view: Shaped<OrbitView>; tick: number; rooms: OrbitRoomLine[] }
   }
 }

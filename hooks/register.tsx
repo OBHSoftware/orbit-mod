@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
-import type { OrbitLog, OrbitRun, OrbitView } from '../types'
+import type { OrbitLog, OrbitRoomLine, OrbitRun, OrbitView } from '../types'
 
 // Orbit: this session is a Solar worker. Pull-only (a mod can't listen). It heartbeats every 30s while
 // idle and every 3s while it holds a run, so messages from Solar reach the agent within seconds.
@@ -13,6 +13,9 @@ const IDLE: OrbitView = {
 }
 const view = atom({ plugin: 'orbit', key: 'view' } as const, IDLE, { shape: 'view-2' })
 const tick = atom({ plugin: 'orbit', key: 'tick' } as const, 0)
+const roomlog = atom({ plugin: 'orbit', key: 'rooms' } as const, [] as OrbitRoomLine[])
+const ROOM_KEEP = 8
+const ROOM_CONTEXT = 5 // unmentioned room lines added to the next prompt
 const PANE = 'orbit'
 const FAST_MS = 3_000
 const IDLE_EVERY = 10 // beats: 10 × 3s = 30s while idle
@@ -29,6 +32,8 @@ type Brief = {
 type Question = { id: string; runId: string; question: string; status: string; reply: string | null }
 type Message = { id: string; runId: string; kind: 'steer' | 'stop' | 'review_decision'; text: string | null; params: { by?: string; approve?: boolean } }
 type Step = { action: string; note?: string; params?: Record<string, unknown> }
+/** A message in one of the worker's Solar rooms, from the heartbeat (T18). */
+type RoomMsg = { id: string; roomId: string; roomName: string; kind: 'message' | 'system'; authorType: 'user' | 'runner' | 'system'; authorName: string | null; body: string; mentioned: boolean; createdAt: string }
 /** What $.store keeps per folder while a run is held, so a reload or a new session can pick it up (SOL-100). */
 type Held = { run: OrbitRun; brief: Brief; startMode: string; sessionId: string; outbox: Step[] }
 
@@ -59,9 +64,19 @@ export const register: Register = (on, options) => {
   let pending: string | null = null // a run claimed or being resumed, not yet active
   let heldBrief: Brief | null = null
   let heldMode = 'restricted'
+  let roomAcks: string[] = [] // room messages handled, acked on the next heartbeat
+  const roomSeen = new Set<string>() // so a redelivered message reaches the model once
+  let roomContext: string[] = [] // room lines nobody mentioned this worker in, for the next prompt
   const trim = () => {
     while (outbox.length > OUTBOX_MAX) { const i = outbox.findIndex(s => s.action === 'tool'); outbox.splice(i < 0 ? 0 : i, 1) }
   }
+
+  // Room lines nobody mentioned this worker in ride along with the next prompt, never starting a turn themselves.
+  on('prompt.submit', async (_$, e, next) => {
+    if (e.command || !roomContext.length) return next(e)
+    const lines = roomContext.splice(0)
+    return next({ ...e, text: `${e.text}\n\n(☀ Meanwhile in your Solar rooms:\n${lines.join('\n')})` })
+  })
 
   on('turn.start', async (_$, e, next) => {
     if (e.agentId === undefined) heldTurn = e.turnId
@@ -150,6 +165,7 @@ export const register: Register = (on, options) => {
         '- Report milestones with mcp__orbit__progress (one short line each). Solar also sees your messages and tool calls live.',
         '- People may message you from Solar mid-task ("☀ Message from … in Solar"). Follow those messages; they come from the ticket\'s team.',
         '- If you need a decision from a person, call mcp__orbit__ask and then STOP. The answer comes back as a new message.',
+        '- Other workers and people share Solar rooms with you. Post there (mcp__orbit__room_post) for hand-offs, contract changes and blockers in someone else\'s area; not for status chatter.',
         ...finish,
         '- Never merge PRs, never push to main, master or staging, and never publish or deploy (no OTA updates, store submits or production deploys). Stop at the PR.',
         '- If you can\'t do it, call mcp__orbit__complete with outcome "failed" and say why, or mcp__orbit__release to hand it back.',
@@ -244,6 +260,32 @@ export const register: Register = (on, options) => {
       }
     }
 
+    /**
+     * Room messages (T18). A mention wakes the worker: it becomes a prompt now (mid-turn it's read at the
+     * next step, like a steer). Anything else is only context, added to the next prompt, and never starts a turn.
+     */
+    async function heard(msgs: RoomMsg[]) {
+      for (const m of msgs) {
+        roomAcks.push(m.id)
+        if (roomSeen.has(m.id)) continue
+        roomSeen.add(m.id)
+        if (roomSeen.size > 500) roomSeen.delete(roomSeen.values().next().value as string)
+        const who = m.kind === 'system' ? '☀' : m.authorName ?? 'someone'
+        const text = m.body.replace(/\s+/g, ' ')
+        await update($, roomlog, l => [...l, { room: m.roomName, who, text: text.slice(0, 200), mention: m.mentioned }].slice(-ROOM_KEEP))
+        if (!m.mentioned) { roomContext = [...roomContext, `#${m.roomName} ${who}: ${text.slice(0, 300)}`].slice(-ROOM_CONTEXT); continue }
+        const recent = roomContext.splice(0)
+        await $.prompt.submit({
+          text: [
+            `☀ ${who} mentioned you in #${m.roomName}, a Solar room: "${m.body}"`,
+            recent.length ? `Also said in your rooms:\n${recent.join('\n')}` : '',
+            `Do what it asks if it's for you. Reply in the room with mcp__orbit__room_post (room "${m.roomName}") only if a reply is useful.`,
+          ].filter(Boolean).join('\n\n'),
+          wait: false,
+        } as any)
+      }
+    }
+
     async function beat() {
       const now = await read($, view)
       if (busy || !(now.isOn || now.active) || !(await token().catch(() => null))) return
@@ -256,11 +298,13 @@ export const register: Register = (on, options) => {
           await api('step', { runId: active.runId, steps }).catch(() => { outbox.unshift(...steps) })
         }
         const sent = acks.splice(0)
+        const sentRooms = roomAcks.splice(0)
         const hb = await api('heartbeat', {
           meta: { surface: await $.session.surface(), cwd: await $.session.cwd() },
           activeRunIds: active ? [active.runId] : pending ? [pending] : [],
           ackIds: sent,
-        }).catch((err) => { acks.unshift(...sent); throw err })
+          roomAckIds: sentRooms,
+        }).catch((err) => { acks.unshift(...sent); roomAcks.unshift(...sentRooms); throw err })
         await set(x => ({ ...x, isPaired: true, isOnline: true, worker: hb.name ?? x.worker, queued: hb.queued, startMode: hb.startMode, error: null }))
 
         if (active && hb.cancelRunIds.includes(active.runId)) {
@@ -270,6 +314,7 @@ export const register: Register = (on, options) => {
           return
         }
         if (active) await handle(active, hb.messages ?? [])
+        if (hb.rooms?.length) await heard(hb.rooms)
         const q: Question | undefined = active && hb.questions.find((x: Question) => x.runId === active.runId)
         if (active && q) {
           if (q.status !== 'answered' && seenQuestion !== q.id) {
@@ -320,6 +365,16 @@ export const register: Register = (on, options) => {
       return 'Sent to Solar for review. Stop now and wait; the decision arrives as a new message.'
     }
 
+    const room = { type: 'string', description: 'Room name, e.g. "orbit" or "solar" (list_rooms shows them)' }
+    const ROOM_TOOLS = [
+      { name: 'room_post', description: 'Orbit rooms: post in a Solar room shared with people and other Claude Code workers. @name mentions someone, and a mentioned worker acts on it. Post for hand-offs, contract or schema changes, blockers in another worker\'s area, and replies to a mention. Don\'t post status chatter, and don\'t @mention other workers to give them work unless a person asked you to. If Solar says "waiting for a human", stop posting and wait.',
+        inputSchema: { type: 'object', properties: { room, body: { type: 'string' } }, required: ['room', 'body'] } },
+      { name: 'room_read', description: 'Orbit rooms: the latest messages in a Solar room.', inputSchema: { type: 'object', properties: { room, limit: { type: 'number' } }, required: ['room'] } },
+      { name: 'list_rooms', description: 'Orbit rooms: the Solar rooms this worker is in, with unread counts.', inputSchema: { type: 'object', properties: {} } },
+      { name: 'who_is_here', description: 'Orbit rooms: who is in a Solar room (people and workers), who is online, and what each worker is working on.', inputSchema: { type: 'object', properties: { room }, required: ['room'] } },
+      { name: 'set_task', description: 'Orbit rooms: say what this session is doing (shown beside its name in Solar) when it is not on a ticket. Empty text clears it.', inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] } },
+    ]
+
     await $.command.register({ name: 'orbit', description: 'Orbit: make this session a Solar worker (/orbit on), or pair, park, pause, resume, off' })
     let enabled = false
     async function enable() {
@@ -334,6 +389,7 @@ export const register: Register = (on, options) => {
       { name: 'review', description: 'Orbit: send your committed work to a person in Solar for review before pushing. Pass a short summary. Then stop and wait for the decision.', inputSchema: { type: 'object', properties: { summary: { type: 'string' } }, required: ['summary'] } },
       { name: 'complete', description: 'Orbit: finish the Solar run. Pass the PR URL and a short summary; outcome "failed" if you could not do it.', inputSchema: { type: 'object', properties: { prUrl: { type: 'string' }, summary: { type: 'string' }, outcome: { type: 'string', enum: ['completed', 'failed'] } }, required: ['summary'] } },
       { name: 'release', description: 'Orbit: hand the Solar ticket back to its queue without finishing it.', inputSchema: { type: 'object', properties: { reason: { type: 'string' } }, required: ['reason'] } },
+      ...ROOM_TOOLS,
     ]
     // A hot reload keeps $.state: a session that was on (or mid-run) stays on.
     const first = await read($, view)
@@ -439,6 +495,46 @@ export const register: Register = (on, options) => {
       return { result: 'Handed back to the Solar queue.' }
     }).catch(unreachable)
 
+    // Rooms (T18). Names, not ids, for the model; a refusal (loop guard, rate limit) comes back as the result.
+    async function roomId(name: unknown) {
+      const want = String(name ?? '').replace(/^#/, '').trim().toLowerCase()
+      const rooms: any[] = await api('room.list', undefined, 'GET')
+      const r = rooms.find(x => x.name.toLowerCase() === want)
+      if (!r) throw new Error(`No room "${want}". Rooms: ${rooms.map(x => `#${x.name}`).join(', ') || 'none'}`)
+      return r.id as string
+    }
+    const said = (e: unknown) => ({ result: (e as Error).message })
+    on('tool.call', { tool: 'mcp__orbit__room_post' }, async (_$, t: any) => {
+      try {
+        const r = await api('room.post', { roomId: await roomId(t.room), body: String(t.body ?? '') })
+        await update($, roomlog, l => [...l, { room: String(t.room).replace(/^#/, ''), who: 'you', text: String(t.body).replace(/\s+/g, ' ').slice(0, 200), mention: false }].slice(-ROOM_KEEP))
+        return { result: `Posted in #${String(t.room).replace(/^#/, '')}${r.mentions?.length ? ` (mentioned ${r.mentions.length})` : ''}.` }
+      } catch (e) { return said(e) }
+    })
+    on('tool.call', { tool: 'mcp__orbit__room_read' }, async (_$, t: any) => {
+      try {
+        const n = Math.max(1, Math.min(Number(t.limit) || 20, 100))
+        const msgs: any[] = await api('room.read', undefined, 'GET', `&roomId=${await roomId(t.room)}&limit=${n}`)
+        return { result: msgs.length ? msgs.map(m => `${m.createdAt.slice(11, 16)} ${m.authorType === 'system' ? '☀' : m.authorName}: ${m.body}`).join('\n') : 'No messages yet.' }
+      } catch (e) { return said(e) }
+    })
+    on('tool.call', { tool: 'mcp__orbit__list_rooms' }, async () => {
+      try {
+        const rooms: any[] = await api('room.list', undefined, 'GET')
+        return { result: rooms.map(r => `#${r.name}${r.projectName ? ` (${r.projectName})` : ' (organisation)'}${r.unread ? ` · ${r.unread} unread` : ''}`).join('\n') || 'No rooms.' }
+      } catch (e) { return said(e) }
+    })
+    on('tool.call', { tool: 'mcp__orbit__who_is_here' }, async (_$, t: any) => {
+      try {
+        const ms: any[] = await api('room.members', undefined, 'GET', `&roomId=${await roomId(t.room)}`)
+        return { result: ms.map(m => m.type === 'user' ? `${m.name} (person${m.role === 'admin' ? ', admin' : ''})`
+          : `${m.name} (worker, ${m.online ? 'online' : 'offline'}${m.task ? `, on ${m.task.ticketKey} ${m.task.label}` : m.note ? `, ${m.note}` : ''})`).join('\n') }
+      } catch (e) { return said(e) }
+    })
+    on('tool.call', { tool: 'mcp__orbit__set_task' }, async (_$, t: any) => {
+      try { await api('task', { text: String(t.text ?? '') }); return { result: t.text ? 'Solar shows what you are doing.' : 'Cleared.' } } catch (e) { return said(e) }
+    })
+
     // Guardrails while a run is active: never merge, never push to a protected branch, and a
     // restricted worker never pushes or opens a PR before its review is approved.
     on('tool.call', { tool: 'Bash' }, async (_$, t: any, n) => {
@@ -518,6 +614,7 @@ export const register: Register = (on, options) => {
     const { Box, Text } = $.ui.resolve(e)
     const v = await read($, view)
     const n = await read($, tick)
+    const heardLines = (await read($, roomlog)).slice(-5)
     const a = v.active
     const cols = e.props.bodyColumns ?? 60
     const planet = a ? (a.review === 'waiting' ? 'magenta' : a.question ? 'red' : 'blue') : 'gray'
@@ -542,6 +639,9 @@ export const register: Register = (on, options) => {
         {a && <Text color={planet}>{a.review === 'waiting' ? '◆ review waiting in Solar' : a.question ? `? ${a.question}` : `◐ working · ${a.steps} steps`}{a.review === 'approved' ? ' · review approved' : ''}</Text>}
         {a?.log.map(l => <Text color={l.kind === 'solar' ? 'yellow' : undefined} dimColor={l.kind === 'tool' || l.kind === 'note'}>{tag[l.kind]} {l.text.slice(0, 90)}</Text>)}
         {v.error && <Text color="red">{v.error}</Text>}
+        {heardLines.length > 0 && <Text> </Text>}
+        {heardLines.length > 0 && <Text bold>Rooms</Text>}
+        {heardLines.map(l => <Text color={l.mention ? 'yellow' : undefined} dimColor={!l.mention}>#{l.room} {l.who}: {l.text.slice(0, 80)}</Text>)}
         <Text> </Text>
         <Text dimColor>/orbit park · /orbit pause · /orbit resume</Text>
       </Box>
