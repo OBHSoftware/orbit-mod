@@ -385,7 +385,7 @@ export const register: Register = (on, options) => {
     }
     const TOOLS = [
       { name: 'progress', description: 'Orbit: record a milestone on the Solar ticket you are working on. One short line.', inputSchema: { type: 'object', properties: { note: { type: 'string' } }, required: ['note'] } },
-      { name: 'ask', description: 'Orbit: ask a person a blocking question on the Solar ticket. After calling it, stop and wait; the answer arrives as a new message.', inputSchema: { type: 'object', properties: { question: { type: 'string' }, context: { type: 'string' } }, required: ['question'] } },
+      { name: 'ask', description: 'Orbit: ask a person a blocking question on the Solar ticket. Offer likely answers as options (up to 6, shown as buttons); they can still reply in their own words. After calling it, stop and wait; the answer arrives as a new message.', inputSchema: { type: 'object', properties: { question: { type: 'string' }, context: { type: 'string' }, options: { type: 'array', items: { type: 'string' } } }, required: ['question'] } },
       { name: 'review', description: 'Orbit: send your committed work to a person in Solar for review before pushing. Pass a short summary. Then stop and wait for the decision.', inputSchema: { type: 'object', properties: { summary: { type: 'string' } }, required: ['summary'] } },
       { name: 'complete', description: 'Orbit: finish the Solar run. Pass the PR URL and a short summary; outcome "failed" if you could not do it.', inputSchema: { type: 'object', properties: { prUrl: { type: 'string' }, summary: { type: 'string' }, outcome: { type: 'string', enum: ['completed', 'failed'] } }, required: ['summary'] } },
       { name: 'release', description: 'Orbit: hand the Solar ticket back to its queue without finishing it.', inputSchema: { type: 'object', properties: { reason: { type: 'string' } }, required: ['reason'] } },
@@ -479,7 +479,7 @@ export const register: Register = (on, options) => {
     on('tool.call', { tool: 'mcp__orbit__ask' }, async (_$, t: any) => {
       const v = await read($, view)
       if (!v.active) return { result: 'No Orbit run in progress.' }
-      const q = await api('question', { runId: v.active.runId, question: t.question, context: t.context })
+      const q = await api('question', { runId: v.active.runId, question: t.question, context: t.context, options: t.options })
       seenQuestion = q.id
       await setRun(a => withLog({ ...a, status: 'blocked', question: t.question }, 'note', `asked: ${t.question}`))
       return { result: 'Asked in Solar. Stop now and wait; the answer will arrive as a new message.' }
