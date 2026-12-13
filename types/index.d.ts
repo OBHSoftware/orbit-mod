@@ -40,6 +40,6 @@ export type OrbitRoomLine = { room: string; who: string; text: string; mention: 
 
 declare module 'claude-code' {
   interface PluginState {
-    orbit: { view: Shaped<OrbitView>; tick: number; rooms: OrbitRoomLine[] }
+    orbit: { view: Shaped<OrbitView>; tick: number; rooms: OrbitRoomLine[]; /** The Solar agent's step while it works (SOL-123). */ solar: string | null }
   }
 }

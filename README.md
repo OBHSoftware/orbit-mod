@@ -60,6 +60,15 @@ Always, during a run: merging PRs, pushes to main, master or staging, OTA update
 `/orbit park [key] [reason]` hands a ticket back and pauses (the key picks one when several are held), `/orbit pause` stops new claims,
 `/orbit resume` restarts them, `/orbit unpair` forgets the token, and `/orbit` opens the ☀ pane.
 
+## The Solar agent
+
+On a paired machine (Orbit on or off) the mod adds a `solar` subagent. Hand it a Solar task in plain words
+("move every high-priority T1 ticket into R2 and tell me what's blocked"); it writes short scripts against the
+SDK in `sdk/` and answers in a few lines. The status line and band show each step (`☀ Solar · Reading T1's tickets`),
+never the scripts. Each spawn gets a 15-minute agent token in a file under the plugin's data folder, read by its
+commands, so the token never appears in a command or the transcript. It stops and asks before more than 20 writes
+or anything irreversible.
+
 ## Develop
 
 ```bash

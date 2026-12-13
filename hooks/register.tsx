@@ -2,6 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
 import type { OrbitLog, OrbitRoomLine, OrbitRun, OrbitView } from '../types'
+import { AGENT, isSolar, REFRESH_MS, stepLine, withSolarEnv } from './solar-agent'
 
 // Orbit: this session is a Solar worker. Pull-only (a mod can't listen). It heartbeats every 30s while
 // idle and every 3s while it holds a run, so messages from Solar reach the agent within seconds.
@@ -16,6 +17,8 @@ const IDLE: OrbitView = {
 const view = atom({ plugin: 'orbit', key: 'view' } as const, IDLE, { shape: 'view-3' })
 const tick = atom({ plugin: 'orbit', key: 'tick' } as const, 0)
 const roomlog = atom({ plugin: 'orbit', key: 'rooms' } as const, [] as OrbitRoomLine[])
+/** The Solar agent's step while it works (SOL-123), for the band; null otherwise. */
+const solarStep = atom({ plugin: 'orbit', key: 'solar' } as const, null as string | null)
 const ROOM_KEEP = 8
 const ROOM_CONTEXT = 5 // unmentioned room lines added to the next prompt
 const PANE = 'orbit'
@@ -614,9 +617,60 @@ export const register: Register = (on, options) => {
       try { await api('task', { text: String(t.text ?? '') }); return { result: t.text ? 'Solar shows what you are doing.' : 'Cleared.' } } catch (e) { return said(e) }
     })
 
+    // SOL-123: the "solar" subagent (./solar-agent.ts). Defined whether or not Orbit is on; offered only when paired.
+    // Each spawn mints a 15-minute agent token into a file its Bash calls read, so no command carries the token.
+    const solarAgents = new Set<string>()
+    let solarFile = '', solarMinted = 0
+    async function solarMint() {
+      const worker = await token()
+      if (!worker) return false
+      const r = await $.http.fetch(`${base}/api/orbit?op=agent-token`, { method: 'POST', headers: { authorization: `Bearer ${worker}` } }).catch(() => null)
+      const jwt = r?.status === 200 ? JSON.parse(r.text || '{}').token : null
+      if (typeof jwt !== 'string' || !jwt) return false
+      if (!solarFile) {
+        const env = await $.process.hookEnv().catch(() => ({} as Record<string, string>))
+        solarFile = `${env.CLAUDE_PLUGIN_DATA || '/tmp'}/solar-agent-${sid || 'session'}.jwt`
+      }
+      await $.fs.write(solarFile, jwt)
+      solarMinted = await $.clock.now()
+      return true
+    }
+    /** A step on the status line and band; with one run held, in its feed too. */
+    async function solarShow(text: string | null) {
+      $.ui.status(text ?? undefined)
+      await update($, solarStep, () => text)
+      const runs = text ? (await read($, view)).runs : []
+      // ponytail: with several runs held the step isn't mirrored; which run's subagent delegated isn't tracked.
+      if (runs.length !== 1) return
+      const id = runs[0]!.runId
+      boxOf(id).push({ action: 'tool', params: { tool: 'Solar', summary: text! } })
+      await setRun(id, x => withLog({ ...x, steps: x.steps + 1 }, 'solar', text!))
+    }
+    await $.agent.register(AGENT).catch(() => undefined)
+    on('agent.offer', async (_$, o, n) => isSolar(o.agent) && !(await token()) ? { isOffered: false } : n(o))
+    on('agent.spawn', async (_$, s, n) => {
+      if (!isSolar(s.subagentType)) return n(s)
+      if (!(await solarMint())) return { deny: 'The Solar agent needs this machine paired with Solar: /orbit pair <code>.' }
+      const r = await n(s)
+      if (r.agentId) solarAgents.add(r.agentId)
+      return r
+    })
+    on('agent.report', async (_$, rep, n) => {
+      if (solarAgents.delete(rep.agentId) && !solarAgents.size) {
+        await solarShow(null)
+        await $.fs.remove(solarFile).catch(() => undefined)
+      }
+      return n(rep)
+    })
+
     // Guardrails while a run is held: never merge, never push to a protected branch, and a
     // restricted worker never pushes or opens a PR before its review is approved.
     on('tool.call', { tool: 'Bash' }, async (_$, t: any, n) => {
+      if (t.agentId && solarAgents.has(t.agentId)) {
+        if ((await $.clock.now()) - solarMinted > REFRESH_MS) await solarMint()
+        await solarShow(stepLine(t.description))
+        t = { ...t, command: withSolarEnv(String(t.command ?? ''), { base, sdk: `${$.plugin.root}/sdk`, tokenFile: solarFile }) }
+      } // and the guardrails below still apply to it
       const v = await read($, view)
       if (!v.runs.length) return n(t)
       const cmd = String(t.command ?? '')
@@ -686,6 +740,11 @@ export const register: Register = (on, options) => {
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    const solar = await read($, solarStep)
+    if (solar && !e.props.hasSurvey) {
+      const { Box, Text } = $.ui.resolve(e)
+      return <Box><Text color="yellow">{solar}</Text></Box>
+    }
     const v = await read($, view)
     if (e.props.hasSurvey || !v.isPaired || !(v.isOn || v.runs.length)) return next(e)
     const { Box, Text } = $.ui.resolve(e)
