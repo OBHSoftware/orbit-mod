@@ -153,6 +153,7 @@
 "GET /api/orbit?op=room.read ?after?&limit?&projectId?&roomId?&runs?&threads?&tickets? — Orbit",
 "GET /api/orbit?op=room.live ?projectId?&roomId? — Orbit → {id, status, startedAt, updatedAt, prUrl, prNumber, ticketId, ticketKey, ticketTitle, ticketStatus, ticketDone, workerId, …+2}[]",
 "GET /api/orbit?op=room.thread ?messageId?&projectId?&roomId? — Orbit → {parent, replies, tickets}",
+"GET /api/orbit?op=room.person ?id?&projectId?&roomId?&type? — Orbit → {id, type, name, role, email, online, task, note, run, activity}",
 "GET /api/orbit?op=room.members ?projectId?&roomId? — Orbit",
 "POST /api/orbit?op=room.post ?projectId? — Orbit — body {roomId?, body?, replyTo?, ticketId?} → {id, hop, mentions}",
 "GET /api/orbit?op=room.questions ?projectId? — Orbit",
