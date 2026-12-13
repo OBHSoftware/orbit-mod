@@ -16,6 +16,8 @@ export type OrbitRun = {
   review: 'none' | 'waiting' | 'approved'
   /** The last few things that happened, newest last, for the pane and band. */
   log: OrbitLog[]
+  /** Handed to a background subagent (max_concurrent > 1, SOL-145); false: worked inline in the main conversation. */
+  dispatched?: boolean
 }
 
 export type OrbitView = {
@@ -27,7 +29,8 @@ export type OrbitView = {
   worker: string | null
   queued: number
   startMode: 'restricted' | 'permissive'
-  active: OrbitRun | null
+  /** Every run this session holds, oldest first (up to the worker's max_concurrent). */
+  runs: OrbitRun[]
   done: number
   error: string | null
 }

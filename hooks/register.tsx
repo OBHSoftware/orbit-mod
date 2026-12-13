@@ -5,13 +5,15 @@ import type { OrbitLog, OrbitRoomLine, OrbitRun, OrbitView } from '../types'
 
 // Orbit: this session is a Solar worker. Pull-only (a mod can't listen). It heartbeats every 30s while
 // idle and every 3s while it holds a run, so messages from Solar reach the agent within seconds.
-// One ticket per session: messages go into the main conversation's turn. Spec: Solar KB "Orbit".
+// It holds up to the worker's max_concurrent runs. With one, the ticket is worked in the main conversation;
+// with more, each is dispatched to a background subagent and the main session coordinates, and every prompt
+// and tool call names its run by runId (SOL-145). Spec: Solar KB "Orbit".
 
 const IDLE: OrbitView = {
   isOn: false, isPaired: false, isOnline: false, isPaused: false, worker: null, queued: 0,
-  startMode: 'restricted', active: null, done: 0, error: null,
+  startMode: 'restricted', runs: [], done: 0, error: null,
 }
-const view = atom({ plugin: 'orbit', key: 'view' } as const, IDLE, { shape: 'view-2' })
+const view = atom({ plugin: 'orbit', key: 'view' } as const, IDLE, { shape: 'view-3' })
 const tick = atom({ plugin: 'orbit', key: 'tick' } as const, 0)
 const roomlog = atom({ plugin: 'orbit', key: 'rooms' } as const, [] as OrbitRoomLine[])
 const ROOM_KEEP = 8
@@ -34,8 +36,22 @@ type Message = { id: string; runId: string; kind: 'steer' | 'stop' | 'review_dec
 type Step = { action: string; note?: string; params?: Record<string, unknown> }
 /** A message in one of the worker's Solar rooms, from the heartbeat (T18). */
 type RoomMsg = { id: string; roomId: string; roomName: string; kind: 'message' | 'system'; authorType: 'user' | 'runner' | 'system'; authorName: string | null; body: string; mentioned: boolean; createdAt: string; replyTo?: string | null }
-/** What $.store keeps per folder while a run is held, so a reload or a new session can pick it up (SOL-100). */
-type Held = { run: OrbitRun; brief: Brief; startMode: string; sessionId: string; outbox: Step[] }
+type Held = { run: OrbitRun; brief: Brief; startMode: string; outbox: Step[] }
+/** What $.store keeps per folder while runs are held, so a reload or a new session can pick them up (SOL-100). */
+type Saved = { sessionId: string; runs: Held[] }
+/** Up to 0.5 the record held one run; read either. */
+const asSaved = (r: any): Saved | null => r?.runs ? r
+  : r?.run ? { sessionId: r.sessionId, runs: [{ run: r.run, brief: r.brief, startMode: r.startMode, outbox: r.outbox ?? [] }] } : null
+/** A run's name in prompts: a dispatched run also carries its runId, so the coordinator knows which subagent it's for. */
+const tag = (a: OrbitRun) => a.dispatched ? ` (runId ${a.runId})` : ''
+const relay = (a: OrbitRun) => a.dispatched ? `\nRelay this to the subagent working on ${a.key} (SendMessage).` : ''
+const heldList = (runs: OrbitRun[]) => runs.map(a => `${a.key} (runId ${a.runId})`).join(', ')
+/** The run a command or tool input names by worktree or branch. Longest match, so SOL-1 never takes SOL-12's path. */
+function named(runs: OrbitRun[], text: string): OrbitRun | undefined {
+  let best: OrbitRun | undefined, len = 0
+  for (const a of runs) for (const s of [a.worktree, `orbit/${a.key.toLowerCase()}`]) if (s && s.length > len && text.includes(s)) { best = a; len = s.length }
+  return best
+}
 
 /** One line for the feed: what a tool call touched, never file contents. */
 function summarize(name: string, input: any, worktree?: string | null): string {
@@ -56,20 +72,21 @@ export const register: Register = (on, options) => {
   const base = String(options?.solarUrl ?? 'https://app.projectsolar.space').replace(/\/+$/, '')
   let busy = false // one beat at a time
   let beats = 0
-  let seenQuestion: string | null = null
-  let usage: Record<string, number> = {}
+  const seenQuestions = new Set<string>()
+  const usage = new Map<string, Record<string, number>>() // per run
   let heldTurn: string | null = null // the main loop's running turn, for Stop
-  let outbox: Step[] = [] // feed steps waiting to be sent
+  const outbox = new Map<string, Step[]>() // per run: feed steps waiting to be sent
   let acks: string[] = [] // Solar messages handled, acked on the next heartbeat
-  let pending: string | null = null // a run claimed or being resumed, not yet active
-  let heldBrief: Brief | null = null
-  let heldMode = 'restricted'
+  let pending: string[] = [] // runs claimed or being resumed, not yet held; no claim while any are
+  const briefs = new Map<string, { brief: Brief; mode: string }>() // per held run
+  const agentRun = new Map<string, string>() // subagent id → the run it works, learned from the worktree its tools touch
   let roomAcks: string[] = [] // room messages handled, acked on the next heartbeat
   const roomSeen = new Set<string>() // so a redelivered message reaches the model once
   let roomContext: string[] = [] // room lines nobody mentioned this worker in, for the next prompt
-  const trim = () => {
-    while (outbox.length > OUTBOX_MAX) { const i = outbox.findIndex(s => s.action === 'tool'); outbox.splice(i < 0 ? 0 : i, 1) }
+  const trim = (box: Step[]) => {
+    while (box.length > OUTBOX_MAX) { const i = box.findIndex(s => s.action === 'tool'); box.splice(i < 0 ? 0 : i, 1) }
   }
+  const boxOf = (runId: string) => outbox.get(runId) ?? outbox.set(runId, []).get(runId)!
 
   // Room lines nobody mentioned this worker in ride along with the next prompt, never starting a turn themselves.
   on('prompt.submit', async (_$, e, next) => {
@@ -85,16 +102,24 @@ export const register: Register = (on, options) => {
 
   on('session.start', async ($, e, next) => {
     const set = (fn: (v: OrbitView) => OrbitView) => update($, view, fn)
-    const setRun = (fn: (a: OrbitRun) => OrbitRun) => set(v => ({ ...v, active: v.active && fn(v.active) }))
+    const setRun = (id: string, fn: (a: OrbitRun) => OrbitRun) => set(v => ({ ...v, runs: v.runs.map(a => a.runId === id ? fn(a) : a) }))
+    /** Let go of a run: completed, released, parked or cancelled. */
+    async function drop(id: string, done = 0) {
+      briefs.delete(id); outbox.delete(id); usage.delete(id)
+      await set(v => ({ ...v, runs: v.runs.filter(a => a.runId !== id), done: v.done + done }))
+    }
     const token = async () => ((await $.store.get('token')) as string | undefined) ?? null
     const runKey = `run:${await $.session.cwd()}`
     const sid = await $.session.id().catch(() => '')
     let saved = ''
-    /** Mirror the held run into $.store (or clear it), only when something changed. */
+    /** Mirror the held runs into $.store (or clear it), only when something changed. */
     async function persist() {
       const v = await read($, view)
-      if (v.active && !heldBrief) return // a run whose brief this load never had: leave its record alone
-      const rec: Held | null = v.active && heldBrief ? { run: v.active, brief: heldBrief, startMode: heldMode, sessionId: sid, outbox } : null
+      if (v.runs.some(a => !briefs.has(a.runId))) return // a run whose brief this load never had: leave the record alone
+      const rec: Saved | null = v.runs.length ? {
+        sessionId: sid,
+        runs: v.runs.map(run => ({ run, brief: briefs.get(run.runId)!.brief, startMode: briefs.get(run.runId)!.mode, outbox: outbox.get(run.runId) ?? [] })),
+      } : null
       const s = JSON.stringify(rec)
       if (s === saved) return
       saved = s
@@ -140,18 +165,22 @@ export const register: Register = (on, options) => {
       }
     }
 
-    function promptFor(b: Brief, wt: { path: string; branch: string; origin: string } | null, startMode: string) {
+    /** The brief. Dispatched (for a subagent), every Orbit tool it names carries the runId. */
+    function promptFor(b: Brief, wt: { path: string; branch: string; origin: string } | null, startMode: string, dispatched = false) {
+      const t = (tool: string) => dispatched ? `${tool} (runId "${b.id}")` : tool
       const repoNote = wt && b.repos.length && !b.repos.some(r => wt.origin.includes(r))
-        ? `\nWARNING: this session's repo (${wt.origin}) is not one of the project's repos (${b.repos.join(', ')}). Hand it back with mcp__orbit__release unless you're sure.` : ''
+        ? `\nWARNING: this session's repo (${wt.origin}) is not one of the project's repos (${b.repos.join(', ')}). Hand it back with ${t('mcp__orbit__release')} unless you're sure.` : ''
       const finish = startMode === 'restricted'
         ? [
-            '- When the work is done and committed, call mcp__orbit__review with a short summary, then STOP. A person reviews the diff in Solar.',
-            '  Pushing is blocked until they approve. You will get a message either to push, or with changes to make (then call mcp__orbit__review again).',
-            '- Once approved: push the branch, open a PR with `gh pr create`, then call mcp__orbit__complete with the PR URL and a short summary.',
+            `- When the work is done and committed, call ${t('mcp__orbit__review')} with a short summary, then STOP. A person reviews the diff in Solar.`,
+            `  Pushing is blocked until they approve. You will get a message either to push, or with changes to make (then call ${t('mcp__orbit__review')} again).`,
+            `- Once approved: push the branch, open a PR with \`gh pr create\`, then call ${t('mcp__orbit__complete')} with the PR URL and a short summary.`,
           ]
-        : ['- When done: commit, push the branch, open a PR with `gh pr create`, then call mcp__orbit__complete with the PR URL and a short summary.']
+        : [`- When done: commit, push the branch, open a PR with \`gh pr create\`, then call ${t('mcp__orbit__complete')} with the PR URL and a short summary.`]
       return [
-        `☀ Orbit picked up ${b.ticket.key} from Solar (${b.project.name}). Work this ticket now.`,
+        dispatched
+          ? `☀ Orbit run ${b.id}: ${b.ticket.key} from Solar (${b.project.name}). Work this ticket now. This session holds other Orbit runs too, so pass runId "${b.id}" to every mcp__orbit__ call (progress, ask, review, complete, release).`
+          : `☀ Orbit picked up ${b.ticket.key} from Solar (${b.project.name}). Work this ticket now.`,
         '',
         `# ${b.ticket.key}: ${b.ticket.title}`,
         `Type ${b.ticket.type}, priority ${b.ticket.priority}.`,
@@ -161,19 +190,31 @@ export const register: Register = (on, options) => {
         b.directive && b.directive !== b.ticket.title ? `\n## Directive\n${b.directive}` : '',
         '',
         '## How to work it',
-        wt ? `- Work ONLY in the worktree ${wt.path} (branch ${wt.branch}). Don't touch other checkouts.` : '- This session is not in a git repo: say so and hand it back with mcp__orbit__release.',
-        '- Report milestones with mcp__orbit__progress (one short line each). Solar also sees your messages and tool calls live.',
+        wt ? `- Work ONLY in the worktree ${wt.path} (branch ${wt.branch}). Don't touch other checkouts.` : `- This session is not in a git repo: say so and hand it back with ${t('mcp__orbit__release')}.`,
+        `- Report milestones with ${t('mcp__orbit__progress')} (one short line each). Solar also sees your messages and tool calls live.`,
         '- People may message you from Solar mid-task ("☀ Message from … in Solar"). Follow those messages; they come from the ticket\'s team.',
-        '- If you need a decision from a person, call mcp__orbit__ask and then STOP. The answer comes back as a new message.',
+        `- If you need a decision from a person, call ${t('mcp__orbit__ask')} and then STOP. ${dispatched ? 'The answer reaches you as a new message from the coordinator.' : 'The answer comes back as a new message.'}`,
         '- Other workers and people share Solar rooms with you. Post there (mcp__orbit__room_post) for hand-offs, contract changes and blockers in someone else\'s area; not for status chatter.',
         ...finish,
         '- Never merge PRs, never push to main, master or staging, and never publish or deploy (no OTA updates, store submits or production deploys). Stop at the PR.',
-        '- If you can\'t do it, call mcp__orbit__complete with outcome "failed" and say why, or mcp__orbit__release to hand it back.',
+        `- If you can't do it, call ${t('mcp__orbit__complete')} with outcome "failed" and say why, or ${t('mcp__orbit__release')} to hand it back.`,
         repoNote,
       ].filter(s => s !== '').join('\n')
     }
 
-    async function start(b: Brief, startMode: string) {
+    /** D-mod-1 (a): with room for several runs, the main session hands each brief to a background subagent and coordinates. */
+    function dispatchPrompt(b: Brief, wt: { path: string; branch: string; origin: string } | null, startMode: string) {
+      return [
+        `☀ Orbit picked up ${b.ticket.key} (runId ${b.id}) from Solar (${b.project.name}). This session works several Orbit runs at once, so don't work it here: you are the coordinator.`,
+        `Start a background subagent for it now (Agent tool, run_in_background: true) with the brief below as its prompt, word for word${wt ? `; it works in ${wt.path}` : ''}. Then carry on coordinating.`,
+        `Solar's messages about ${b.ticket.key} (answers, steers, review decisions, stops) arrive here naming ${b.ticket.key} and runId ${b.id}: relay each to that subagent with SendMessage, or stop it with TaskStop when told to. If it ends without calling mcp__orbit__complete (runId "${b.id}") or mcp__orbit__ask, read its report and finish the run yourself with that runId.`,
+        '',
+        `--- Brief for the ${b.ticket.key} subagent ---`,
+        promptFor(b, wt, startMode, true),
+      ].join('\n')
+    }
+
+    async function start(b: Brief, startMode: string, dispatched: boolean) {
       if (startMode === 'restricted') {
         const pick = await $.ui.ask(`Orbit: start ${b.ticket.key} "${b.ticket.title}"?`, ['Start', 'Hand back']).catch(() => 'Hand back')
         if (pick !== 'Start') {
@@ -183,77 +224,88 @@ export const register: Register = (on, options) => {
       }
       let wt: Awaited<ReturnType<typeof worktree>> = null
       try { wt = await worktree(b.ticket.key) } catch (err) { $.ui.toast(`Orbit: worktree failed: ${(err as Error).message}`) }
-      const active: OrbitRun = {
+      const run: OrbitRun = {
         runId: b.id, key: b.ticket.key, title: b.ticket.title, startedAt: await $.clock.now(),
         worktree: wt?.path ?? null, base: wt?.base ?? null, steps: 0, status: 'running', prUrl: null, question: null,
-        review: 'none', log: [{ kind: 'note', text: wt ? `worktree ${wt.branch}` : 'no worktree' }],
+        review: 'none', log: [{ kind: 'note', text: wt ? `worktree ${wt.branch}` : 'no worktree' }], dispatched,
       }
-      usage = {}
-      outbox = []
-      heldBrief = b
-      heldMode = startMode
-      await set(v => ({ ...v, active }))
+      usage.set(b.id, {})
+      outbox.set(b.id, [])
+      briefs.set(b.id, { brief: b, mode: startMode })
+      await set(v => ({ ...v, runs: [...v.runs.filter(a => a.runId !== b.id), run] }))
+      pending = pending.filter(id => id !== b.id) // held now: the next beat may claim again
       await persist()
       await api('step', { runId: b.id, steps: [{ action: 'start', note: wt ? `worktree ${wt.branch}` : 'no worktree' }] }).catch(() => undefined)
-      await $.prompt.submit({ text: promptFor(b, wt, startMode) })
+      await $.prompt.submit(dispatched ? { text: dispatchPrompt(b, wt, startMode), wait: false } as any : { text: promptFor(b, wt, startMode) })
     }
 
     /**
-     * A run this folder held when the session closed, crashed or reloaded (SOL-100). The same session
-     * (a reload) takes it back silently; a new session asks first, then gets the brief and where it was.
+     * The runs this folder held when the session closed, crashed or reloaded (SOL-100). The same session
+     * (a reload) takes them back silently; a new session asks first, then gets each brief and where it was.
      */
     async function resume() {
-      const rec = (await $.store.get(runKey)) as Held | undefined
-      if (!rec?.run || !(await token())) return
+      const rec = asSaved(await $.store.get(runKey))
+      if (!rec?.runs.length || !(await token())) return
       const same = !!sid && rec.sessionId === sid
       if (!same) {
-        const pick = await $.ui.ask(`Orbit: ${rec.run.key} "${rec.run.title}" was in progress in this folder. Resume it in this session?`, ['Resume', 'Not here']).catch(() => 'Not here')
+        const r = rec.runs[0]!.run
+        const q = rec.runs.length === 1
+          ? `Orbit: ${r.key} "${r.title}" was in progress in this folder. Resume it in this session?`
+          : `Orbit: ${rec.runs.length} runs were in progress in this folder (${rec.runs.map(h => h.run.key).join(', ')}). Resume them in this session?`
+        const pick = await $.ui.ask(q, ['Resume', 'Not here']).catch(() => 'Not here')
         if (pick !== 'Resume') return
       }
-      pending = rec.run.runId
+      pending = rec.runs.map(h => h.run.runId)
       try {
-        const hb = await api('heartbeat', { activeRunIds: [rec.run.runId] })
-        if (hb.cancelRunIds?.includes(rec.run.runId)) {
-          await $.store.delete(runKey)
-          $.ui.toast(`Orbit: ${rec.run.key} was cancelled or handed elsewhere while this session was away`)
-          return
+        const hb = await api('heartbeat', { activeRunIds: pending })
+        const keep = rec.runs.filter(h => !hb.cancelRunIds?.includes(h.run.runId))
+        for (const h of rec.runs) if (!keep.includes(h)) $.ui.toast(`Orbit: ${h.run.key} was cancelled or handed elsewhere while this session was away`)
+        if (!keep.length) { await $.store.delete(runKey); return }
+        for (const h of keep) {
+          briefs.set(h.run.runId, { brief: h.brief, mode: h.startMode })
+          outbox.set(h.run.runId, [...(h.outbox ?? []), ...(outbox.get(h.run.runId) ?? [])])
+          usage.set(h.run.runId, {})
         }
-        heldBrief = rec.brief
-        heldMode = rec.startMode
-        outbox = [...(rec.outbox ?? []), ...outbox]
-        await set(v => ({ ...v, isOn: true, isPaired: true, isOnline: true, error: null, active: withLog(rec.run, 'note', 'resumed') }))
+        await set(v => ({ ...v, isOn: true, isPaired: true, isOnline: true, error: null, runs: keep.map(h => withLog(h.run, 'note', 'resumed')) }))
         await enable()
         await persist()
-        if (!same) {
-          const path = rec.run.worktree
-          const wt = path ? { path, branch: `orbit/${rec.run.key.toLowerCase()}`, origin: await git(['remote', 'get-url', 'origin'], path).catch(() => '') } : null
-          const where = rec.run.log.map(l => `- ${l.text}`).join('\n')
-          await $.prompt.submit({ text: `☀ Orbit: resuming ${rec.run.key} after the session restarted. The last things that happened:\n${where}\nCheck the worktree's git status and log, then carry on.\n\n${promptFor(rec.brief, wt, rec.startMode)}` })
+        if (!same) for (const { run, brief, startMode } of keep) {
+          const path = run.worktree
+          const wt = path ? { path, branch: `orbit/${run.key.toLowerCase()}`, origin: await git(['remote', 'get-url', 'origin'], path).catch(() => '') } : null
+          const where = run.log.map(l => `- ${l.text}`).join('\n')
+          await $.prompt.submit(run.dispatched
+            ? { text: `☀ Orbit: resuming ${run.key} (runId ${run.runId}) after the session restarted. The last things that happened:\n${where}\nIts subagent went with the old session: start a new one as below, and tell it to check the worktree's git status and log first.\n\n${dispatchPrompt(brief, wt, startMode)}`, wait: false } as any
+            : { text: `☀ Orbit: resuming ${run.key} after the session restarted. The last things that happened:\n${where}\nCheck the worktree's git status and log, then carry on.\n\n${promptFor(brief, wt, startMode)}` })
         }
       } finally {
-        pending = null
+        pending = []
       }
     }
 
-    /** Solar's messages for the active run: steer, stop, review decisions. Each is acked once handled. */
-    async function handle(active: OrbitRun, messages: Message[]) {
+    /** Solar's messages for the held runs: steer, stop, review decisions, each to its own run. Each is acked once handled. */
+    async function handle(runs: OrbitRun[], messages: Message[]) {
       for (const m of messages) {
-        if (m.runId !== active.runId) continue
+        const active = runs.find(a => a.runId === m.runId)
+        if (!active) continue
         const by = m.params?.by ?? 'Someone'
+        const name = `${active.key}${tag(active)}`
         if (m.kind === 'steer') {
-          await $.prompt.submit({ text: `☀ Message from ${by} in Solar about ${active.key}: ${m.text ?? ''}`, wait: false } as any)
-          await setRun(a => withLog(a, 'solar', `${by}: ${m.text ?? ''}`))
+          await $.prompt.submit({ text: `☀ Message from ${by} in Solar about ${name}: ${m.text ?? ''}${relay(active)}`, wait: false } as any)
+          await setRun(active.runId, a => withLog(a, 'solar', `${by}: ${m.text ?? ''}`))
         } else if (m.kind === 'stop') {
-          if (heldTurn) await $.turn.abort({ turnId: heldTurn }).catch(() => undefined)
-          await setRun(a => withLog(a, 'solar', `${by} stopped the turn`))
+          // A dispatched run's work is in its subagent: aborting the coordinator's turn would stop the wrong thing.
+          if (active.dispatched) await $.prompt.submit({ text: `☀ ${by} stopped the work on ${name} from Solar. Stop the subagent working on ${active.key} (TaskStop) and wait for further messages about it.`, wait: false } as any)
+          else if (heldTurn) await $.turn.abort({ turnId: heldTurn }).catch(() => undefined)
+          await setRun(active.runId, a => withLog(a, 'solar', `${by} stopped the turn`))
           $.ui.toast(`Orbit: ${by} stopped the turn on ${active.key} from Solar`)
         } else if (m.kind === 'review_decision') {
           const ok = m.params?.approve === true
-          await setRun(a => withLog({ ...a, status: 'running', review: ok ? 'approved' : 'none' }, 'solar', ok ? `${by} approved the review` : `${by}: ${m.text ?? ''}`))
+          await setRun(active.runId, a => withLog({ ...a, status: 'running', review: ok ? 'approved' : 'none' }, 'solar', ok ? `${by} approved the review` : `${by}: ${m.text ?? ''}`))
+          const call = (tool: string) => active.dispatched ? `${tool} (runId "${active.runId}")` : tool
           await $.prompt.submit({
-            text: ok
-              ? `☀ ${by} approved your work on ${active.key} in Solar. Push the branch, open the PR with \`gh pr create\`, then call mcp__orbit__complete.`
-              : `☀ ${by} requested changes on ${active.key} in Solar: "${m.text ?? ''}". Make them, commit, then call mcp__orbit__review again.`,
+            text: (ok
+              ? `☀ ${by} approved your work on ${name} in Solar. Push the branch, open the PR with \`gh pr create\`, then call ${call('mcp__orbit__complete')}.`
+              : `☀ ${by} requested changes on ${name} in Solar: "${m.text ?? ''}". Make them, commit, then call ${call('mcp__orbit__review')} again.`) + relay(active),
           })
         }
         acks.push(m.id)
@@ -288,51 +340,55 @@ export const register: Register = (on, options) => {
 
     async function beat() {
       const now = await read($, view)
-      if (busy || !(now.isOn || now.active) || !(await token().catch(() => null))) return
+      if (busy || !(now.isOn || now.runs.length) || !(await token().catch(() => null))) return
       busy = true
       try {
         const v = await read($, view)
-        const active = v.active
-        if (active && outbox.length) {
-          const steps = outbox.splice(0, 200)
-          await api('step', { runId: active.runId, steps }).catch(() => { outbox.unshift(...steps) })
+        for (const a of v.runs) {
+          const box = outbox.get(a.runId)
+          if (!box?.length) continue
+          const steps = box.splice(0, 200)
+          await api('step', { runId: a.runId, steps }).catch(() => { box.unshift(...steps) })
         }
         const sent = acks.splice(0)
         const sentRooms = roomAcks.splice(0)
         const hb = await api('heartbeat', {
           meta: { surface: await $.session.surface(), cwd: await $.session.cwd() },
-          activeRunIds: active ? [active.runId] : pending ? [pending] : [],
+          activeRunIds: [...v.runs.map(a => a.runId), ...pending],
           ackIds: sent,
           roomAckIds: sentRooms,
         }).catch((err) => { acks.unshift(...sent); roomAcks.unshift(...sentRooms); throw err })
         await set(x => ({ ...x, isPaired: true, isOnline: true, worker: hb.name ?? x.worker, queued: hb.queued, startMode: hb.startMode, error: null }))
 
-        if (active && hb.cancelRunIds.includes(active.runId)) {
-          await set(x => ({ ...x, active: null }))
-          $.ui.toast(`Orbit: ${active.key} was cancelled in Solar`)
-          await $.prompt.submit({ text: `☀ Orbit: Solar cancelled the run on ${active.key}. Stop working on it now; leave the worktree as it is.`, wait: false } as any)
-          return
+        const runs: OrbitRun[] = []
+        for (const a of v.runs) {
+          if (!hb.cancelRunIds.includes(a.runId)) { runs.push(a); continue }
+          await drop(a.runId)
+          $.ui.toast(`Orbit: ${a.key} was cancelled in Solar`)
+          await $.prompt.submit({ text: `☀ Orbit: Solar cancelled the run on ${a.key}${tag(a)}. Stop ${a.dispatched ? 'the subagent working on it (TaskStop)' : 'working on it'} now; leave the worktree as it is.`, wait: false } as any)
         }
-        if (active) await handle(active, hb.messages ?? [])
+        await handle(runs, hb.messages ?? [])
         if (hb.rooms?.length) await heard(hb.rooms)
-        const q: Question | undefined = active && hb.questions.find((x: Question) => x.runId === active.runId)
-        if (active && q) {
-          if (q.status !== 'answered' && seenQuestion !== q.id) {
-            seenQuestion = q.id
-            await setRun(a => withLog({ ...a, status: 'blocked', question: q.question }, 'note', `asked: ${q.question}`))
+        for (const active of runs) {
+          const q: Question | undefined = hb.questions.find((x: Question) => x.runId === active.runId)
+          if (!q) continue
+          if (q.status !== 'answered' && !seenQuestions.has(q.id)) {
+            seenQuestions.add(q.id)
+            await setRun(active.runId, a => withLog({ ...a, status: 'blocked', question: q.question }, 'note', `asked: ${q.question}`))
             // A question the model didn't ask (the ticket moved under it, D5): tell it to stop.
-            if (active.status !== 'blocked') await $.prompt.submit({ text: `☀ Orbit: Solar is asking about ${active.key}: "${q.question}". Stop and wait for the answer.`, wait: false } as any)
+            if (active.status !== 'blocked') await $.prompt.submit({ text: `☀ Orbit: Solar is asking about ${active.key}${tag(active)}: "${q.question}". ${active.dispatched ? `Tell the subagent working on ${active.key} to stop and wait for the answer (SendMessage).` : 'Stop and wait for the answer.'}`, wait: false } as any)
           } else if (q.status === 'answered' && active.question) {
             await api('question', undefined, 'GET', `&id=${q.id}`) // flips the run back to running
-            await setRun(a => withLog({ ...a, status: 'running', question: null }, 'solar', `answer: ${q.reply ?? ''}`))
-            await $.prompt.submit({ text: `☀ Orbit: answer from Solar on ${active.key}: "${q.reply ?? ''}" (to: "${q.question}"). Carry on accordingly.` })
+            await setRun(active.runId, a => withLog({ ...a, status: 'running', question: null }, 'solar', `answer: ${q.reply ?? ''}`))
+            await $.prompt.submit({ text: `☀ Orbit: answer from Solar on ${active.key}${tag(active)}: "${q.reply ?? ''}" (to: "${q.question}"). Carry on accordingly.${relay(active)}` })
           }
-          return
         }
-        if (!active && !pending && !v.isPaused && hb.queued > 0) {
+        // One claim per beat, and none while one is still starting: the server's slot check isn't locked (orbit.ts claim()).
+        const max = hb.maxConcurrent ?? 1
+        if (!pending.length && !v.isPaused && hb.queued > 0 && runs.length < max) {
           const { run } = await api('claim')
           // Not awaited: a restricted "Start?" can wait on a person while the beat keeps the lease alive.
-          if (run) { pending = run.id; void start(run, hb.startMode).catch(() => undefined).finally(() => { pending = null }) }
+          if (run) { pending = [run.id]; void start(run, hb.startMode, max > 1).catch(() => undefined).finally(() => { pending = pending.filter(id => id !== run.id) }) }
         }
       } catch (err) {
         await set(x => ({ ...x, isOnline: false, error: (err as Error).message.slice(0, 200) })).catch(() => undefined)
@@ -342,26 +398,37 @@ export const register: Register = (on, options) => {
       }
     }
 
-    async function finish(body: object) {
-      const v = await read($, view)
-      if (!v.active) return 'There is no Orbit run in progress.'
-      if (outbox.length) await api('step', { runId: v.active.runId, steps: outbox.splice(0, 200) }).catch(() => undefined)
-      const r = await api('complete', { runId: v.active.runId, ...body, usage })
-      await set(x => ({ ...x, active: null, done: x.done + 1 }))
+    /** The run a tool call is for: its runId or ticketKey, else the only one held. Otherwise a message for the model. */
+    async function pick(t: any): Promise<OrbitRun | string> {
+      const { runs } = await read($, view)
+      const want = String(t?.runId ?? t?.ticketKey ?? '').trim()
+      if (want) return runs.find(a => a.runId === want || a.key.toLowerCase() === want.toLowerCase())
+        ?? `No Orbit run ${want} in this session.${runs.length ? ` It holds ${heldList(runs)}.` : ''}`
+      if (runs.length === 1) return runs[0]!
+      return runs.length ? `This session holds ${runs.length} runs: ${heldList(runs)}. Pass runId (or ticketKey) to say which.` : 'No Orbit run in progress.'
+    }
+
+    async function finish(t: any, body: object) {
+      const a = await pick(t)
+      if (typeof a === 'string') return a
+      const box = outbox.get(a.runId)
+      if (box?.length) await api('step', { runId: a.runId, steps: box.splice(0, 200) }).catch(() => undefined)
+      const r = await api('complete', { runId: a.runId, ...body, usage: usage.get(a.runId) ?? {} })
+      await drop(a.runId, 1)
       await persist()
       return `Solar recorded the run as ${r.status}.`
     }
 
-    async function review(summary: string) {
-      const v = await read($, view)
-      const a = v.active
-      if (!a) return 'No Orbit run in progress.'
+    async function review(t: any) {
+      const summary = String(t.summary ?? '')
+      const a = await pick(t)
+      if (typeof a === 'string') return a
       if (!a.worktree) return 'This run has no worktree, so there is nothing to review.'
       const against = a.base ?? 'HEAD'
       const diffStat = await git(['diff', '--stat', against], a.worktree)
       const diff = await $.session.redact((await git(['diff', against], a.worktree)).slice(0, 99_000))
       await api('review', { runId: a.runId, summary, diffStat, diff })
-      await setRun(x => withLog({ ...x, status: 'blocked', review: 'waiting' }, 'note', 'sent for review'))
+      await setRun(a.runId, x => withLog({ ...x, status: 'blocked', review: 'waiting' }, 'note', 'sent for review'))
       return 'Sent to Solar for review. Stop now and wait; the decision arrives as a new message.'
     }
 
@@ -383,32 +450,37 @@ export const register: Register = (on, options) => {
       for (const t of TOOLS) await $.tool.register(t)
       void $.ui.open({ id: PANE, title: '☀ Orbit' }).catch(() => undefined)
     }
+    // Every run tool takes the run it's for. Optional while the session holds one run; required once it holds several.
+    const which = {
+      runId: { type: 'string', description: 'The Orbit run this is for (its brief names it). Needed when the session holds several runs.' },
+      ticketKey: { type: 'string', description: 'Instead of runId: the ticket key, e.g. SOL-12.' },
+    }
     const TOOLS = [
-      { name: 'progress', description: 'Orbit: record a milestone on the Solar ticket you are working on. One short line.', inputSchema: { type: 'object', properties: { note: { type: 'string' } }, required: ['note'] } },
-      { name: 'ask', description: 'Orbit: ask a person a blocking question on the Solar ticket. Offer likely answers as options (up to 6, shown as buttons); they can still reply in their own words. After calling it, stop and wait; the answer arrives as a new message.', inputSchema: { type: 'object', properties: { question: { type: 'string' }, context: { type: 'string' }, options: { type: 'array', items: { type: 'string' } } }, required: ['question'] } },
-      { name: 'review', description: 'Orbit: send your committed work to a person in Solar for review before pushing. Pass a short summary. Then stop and wait for the decision.', inputSchema: { type: 'object', properties: { summary: { type: 'string' } }, required: ['summary'] } },
-      { name: 'complete', description: 'Orbit: finish the Solar run. Pass the PR URL and a short summary; outcome "failed" if you could not do it.', inputSchema: { type: 'object', properties: { prUrl: { type: 'string' }, summary: { type: 'string' }, outcome: { type: 'string', enum: ['completed', 'failed'] } }, required: ['summary'] } },
-      { name: 'release', description: 'Orbit: hand the Solar ticket back to its queue without finishing it.', inputSchema: { type: 'object', properties: { reason: { type: 'string' } }, required: ['reason'] } },
+      { name: 'progress', description: 'Orbit: record a milestone on the Solar ticket you are working on. One short line.', inputSchema: { type: 'object', properties: { note: { type: 'string' }, ...which }, required: ['note'] } },
+      { name: 'ask', description: 'Orbit: ask a person a blocking question on the Solar ticket. Offer likely answers as options (up to 6, shown as buttons); they can still reply in their own words. After calling it, stop and wait; the answer arrives as a new message.', inputSchema: { type: 'object', properties: { question: { type: 'string' }, context: { type: 'string' }, options: { type: 'array', items: { type: 'string' } }, ...which }, required: ['question'] } },
+      { name: 'review', description: 'Orbit: send your committed work to a person in Solar for review before pushing. Pass a short summary. Then stop and wait for the decision.', inputSchema: { type: 'object', properties: { summary: { type: 'string' }, ...which }, required: ['summary'] } },
+      { name: 'complete', description: 'Orbit: finish the Solar run. Pass the PR URL and a short summary; outcome "failed" if you could not do it.', inputSchema: { type: 'object', properties: { prUrl: { type: 'string' }, summary: { type: 'string' }, outcome: { type: 'string', enum: ['completed', 'failed'] }, ...which }, required: ['summary'] } },
+      { name: 'release', description: 'Orbit: hand the Solar ticket back to its queue without finishing it.', inputSchema: { type: 'object', properties: { reason: { type: 'string' }, ...which }, required: ['reason'] } },
       ...ROOM_TOOLS,
     ]
     // A hot reload keeps $.state: a session that was on (or mid-run) stays on.
     const first = await read($, view)
     // ...but not the module's variables: take the brief and unsent steps back from the store, or the
     // next persist() would see no brief and delete the record a later crash needs to resume.
-    if (first.active) {
-      const rec = (await $.store.get(runKey).catch(() => undefined)) as Held | undefined
-      if (rec?.run?.runId === first.active.runId) {
-        heldBrief = rec.brief
-        heldMode = rec.startMode
-        outbox = [...(rec.outbox ?? []), ...outbox]
+    if (first.runs.length) {
+      const rec = asSaved(await $.store.get(runKey).catch(() => undefined))
+      for (const h of rec?.runs ?? []) {
+        if (!first.runs.some(a => a.runId === h.run.runId)) continue
+        briefs.set(h.run.runId, { brief: h.brief, mode: h.startMode })
+        outbox.set(h.run.runId, [...(h.outbox ?? []), ...(outbox.get(h.run.runId) ?? [])])
       }
     }
-    if (first.isOn || first.active) await enable()
-    if (!first.active) void resume().catch(() => undefined)
+    if (first.isOn || first.runs.length) await enable()
+    if (!first.runs.length) void resume().catch(() => undefined)
     $.clock.every(FAST_MS, () => {
       beats++
-      // Fast while a run is active, every 30s otherwise. A session ending mid-read rejects: ignore it.
-      void read($, view).then(v => { if (v.active || beats % IDLE_EVERY === 0) void beat() }, () => undefined)
+      // Fast while a run is held, every 30s otherwise. A session ending mid-read rejects: ignore it.
+      void read($, view).then(v => { if (v.runs.length || beats % IDLE_EVERY === 0) void beat() }, () => undefined)
     })
     $.clock.every(1000, () => void update($, tick, n => (n + 1) % 3600).catch(() => undefined))
     void beat()
@@ -442,22 +514,28 @@ export const register: Register = (on, options) => {
       }
       if (verb === 'off') {
         const v = await read($, view)
-        if (v.active) return { text: `Orbit: this session is working ${v.active.key}. /orbit park hands it back first.` }
+        if (v.runs.length) return { text: `Orbit: this session is working ${v.runs.map(a => a.key).join(', ')}. /orbit park hands it back first.` }
         await set(x => ({ ...x, isOn: false, isOnline: false }))
         return { text: 'Orbit off: this session is an ordinary session again. Solar shows the worker offline until a session switches it on.' }
       }
       if (verb === 'park') {
         const v = await read($, view)
-        if (!v.active) return { text: 'Orbit: nothing to park.' }
-        if (heldTurn) await $c.turn.abort({ turnId: heldTurn }).catch(() => undefined)
-        await api('release', { runId: v.active.runId, reason: rest.join(' ') || 'parked in Claude Code' })
-        await set(x => ({ ...x, active: null, isPaused: true }))
+        if (!v.runs.length) return { text: 'Orbit: nothing to park.' }
+        const w = rest[0]?.toLowerCase()
+        const named = w ? v.runs.find(a => a.runId === rest[0] || a.key.toLowerCase() === w) : undefined
+        const a = named ?? (v.runs.length === 1 ? v.runs[0]! : undefined)
+        if (!a) return { text: `Orbit: this session holds ${v.runs.map(x => x.key).join(', ')}. /orbit park <key> [reason] says which.` }
+        if (a.dispatched) await $c.prompt.submit({ text: `☀ Orbit: ${a.key}${tag(a)} was parked and handed back to Solar. Stop the subagent working on it (TaskStop); leave the worktree as it is.`, wait: false } as any).catch(() => undefined)
+        else if (heldTurn) await $c.turn.abort({ turnId: heldTurn }).catch(() => undefined)
+        await api('release', { runId: a.runId, reason: (named ? rest.slice(1) : rest).join(' ') || 'parked in Claude Code' })
+        await drop(a.runId)
+        await set(x => ({ ...x, isPaused: true }))
         await persist()
-        return { text: `Orbit: ${v.active.key} handed back to Solar, and Orbit is paused (/orbit resume to take work again).` }
+        return { text: `Orbit: ${a.key} handed back to Solar, and Orbit is paused (/orbit resume to take work again).` }
       }
       if (verb === 'pause' || verb === 'resume') {
         await set(v => ({ ...v, isPaused: verb === 'pause' }))
-        return { text: verb === 'pause' ? 'Orbit paused: it finishes the current run but claims nothing new.' : 'Orbit resumed.' }
+        return { text: verb === 'pause' ? 'Orbit paused: it finishes the current runs but claims nothing new.' : 'Orbit resumed.' }
       }
       if (verb === 'unpair') {
         await $c.store.delete('token')
@@ -466,32 +544,32 @@ export const register: Register = (on, options) => {
         return { text: 'Orbit unpaired on this machine. Revoke the worker in Solar too.' }
       }
       await $c.ui.open({ id: PANE, title: '☀ Orbit' })
-      return { text: 'Orbit: /orbit on · /orbit off · /orbit pair <code> [name] · /orbit park [reason] · /orbit pause · /orbit resume · /orbit unpair' }
+      return { text: 'Orbit: /orbit on · /orbit off · /orbit pair <code> [name] · /orbit park [key] [reason] · /orbit pause · /orbit resume · /orbit unpair' }
     })
 
     on('tool.call', { tool: 'mcp__orbit__progress' }, async (_$, t: any) => {
-      const v = await read($, view)
-      if (!v.active) return { result: 'No Orbit run in progress.' }
-      await api('step', { runId: v.active.runId, steps: [{ action: 'progress', note: String(t.note).slice(0, 500) }] })
-      await setRun(a => withLog({ ...a, steps: a.steps + 1 }, 'note', String(t.note)))
+      const a = await pick(t)
+      if (typeof a === 'string') return { result: a }
+      await api('step', { runId: a.runId, steps: [{ action: 'progress', note: String(t.note).slice(0, 500) }] })
+      await setRun(a.runId, x => withLog({ ...x, steps: x.steps + 1 }, 'note', String(t.note)))
       return { result: 'Recorded on the Solar ticket.' }
     }).catch(unreachable)
     on('tool.call', { tool: 'mcp__orbit__ask' }, async (_$, t: any) => {
-      const v = await read($, view)
-      if (!v.active) return { result: 'No Orbit run in progress.' }
-      const q = await api('question', { runId: v.active.runId, question: t.question, context: t.context, options: t.options })
-      seenQuestion = q.id
-      await setRun(a => withLog({ ...a, status: 'blocked', question: t.question }, 'note', `asked: ${t.question}`))
+      const a = await pick(t)
+      if (typeof a === 'string') return { result: a }
+      const q = await api('question', { runId: a.runId, question: t.question, context: t.context, options: t.options })
+      seenQuestions.add(q.id)
+      await setRun(a.runId, x => withLog({ ...x, status: 'blocked', question: t.question }, 'note', `asked: ${t.question}`))
       return { result: 'Asked in Solar. Stop now and wait; the answer will arrive as a new message.' }
     }).catch(unreachable)
-    on('tool.call', { tool: 'mcp__orbit__review' }, async (_$, t: any) => ({ result: await review(String(t.summary ?? '')) })).catch(unreachable)
+    on('tool.call', { tool: 'mcp__orbit__review' }, async (_$, t: any) => ({ result: await review(t) })).catch(unreachable)
     on('tool.call', { tool: 'mcp__orbit__complete' }, async (_$, t: any) =>
-      ({ result: await finish({ prUrl: t.prUrl, summary: t.summary, outcome: t.outcome ?? 'completed' }) })).catch(unreachable)
+      ({ result: await finish(t, { prUrl: t.prUrl, summary: t.summary, outcome: t.outcome ?? 'completed' }) })).catch(unreachable)
     on('tool.call', { tool: 'mcp__orbit__release' }, async (_$, t: any) => {
-      const v = await read($, view)
-      if (!v.active) return { result: 'No Orbit run in progress.' }
-      await api('release', { runId: v.active.runId, reason: t.reason })
-      await set(x => ({ ...x, active: null }))
+      const a = await pick(t)
+      if (typeof a === 'string') return { result: a }
+      await api('release', { runId: a.runId, reason: t.reason })
+      await drop(a.runId)
       await persist()
       return { result: 'Handed back to the Solar queue.' }
     }).catch(unreachable)
@@ -536,20 +614,23 @@ export const register: Register = (on, options) => {
       try { await api('task', { text: String(t.text ?? '') }); return { result: t.text ? 'Solar shows what you are doing.' : 'Cleared.' } } catch (e) { return said(e) }
     })
 
-    // Guardrails while a run is active: never merge, never push to a protected branch, and a
+    // Guardrails while a run is held: never merge, never push to a protected branch, and a
     // restricted worker never pushes or opens a PR before its review is approved.
     on('tool.call', { tool: 'Bash' }, async (_$, t: any, n) => {
       const v = await read($, view)
-      const a = v.active
-      if (!a) return n(t)
+      if (!v.runs.length) return n(t)
       const cmd = String(t.command ?? '')
       if (/\bgh\s+pr\s+merge\b|\bgh\s+api\b[^|;&\n]*\/merge\b/.test(cmd)) return { deny: 'Orbit: workers never merge. A person merges the PR.' }
       if (/\beas\s+(update|submit)(?![:\w-])|\b(npm|pnpm|yarn)\s+run\s+(update|deploy|release)[:\w-]*|\bvercel\b[^|;&\n]*--prod\b|\bvercel\s+deploy\b/.test(cmd)) {
         return { deny: 'Orbit: workers never publish or deploy (OTA updates, store submits, production deploys). Leave that to a person after the PR merges.' }
       }
       if (/\bgit\s+push\b[^|;&\n]*\b(main|master|staging)\b/.test(cmd)) return { deny: 'Orbit: never push to main, master or staging. Push the orbit/ branch.' }
-      if (v.startMode === 'restricted' && a.review !== 'approved' && /\bgit\s+push\b|\bgh\s+pr\s+create\b/.test(cmd)) {
-        return { deny: 'Orbit: this worker is restricted. Commit, call mcp__orbit__review, and wait for approval in Solar before pushing.' }
+      if (v.startMode === 'restricted' && /\bgit\s+push\b|\bgh\s+pr\s+create\b/.test(cmd)) {
+        // The run the command names (worktree or branch); if it names none, every held run must be approved.
+        const hit = named(v.runs, cmd)
+        if ((hit ? [hit] : v.runs).some(a => a.review !== 'approved')) {
+          return { deny: `Orbit: this worker is restricted. Commit, call mcp__orbit__review, and wait for approval in Solar before pushing.${v.runs.length > 1 && !hit ? ' Name the run\'s worktree or branch in the command so Orbit can tell which run it is.' : ''}` }
+        }
       }
       return n(t)
     })
@@ -559,37 +640,66 @@ export const register: Register = (on, options) => {
 
   // The live feed: what the agent says and which tools it calls, sent to Solar in batches. Read from
   // each model response (turn.step) rather than session.append, which other plugins may consume first.
+  // One run worked inline: the main conversation is its feed, as before. Dispatched runs (SOL-145): a tool call
+  // belongs to the run whose worktree or branch it names, and a subagent's other lines to the run it was seen on.
   on('turn.step', async function* ($, e, next) {
     const r = yield* next(e)
-    const a = e.agentId === undefined && r ? (await read($, view).catch(() => IDLE)).active : null
-    if (!a) return r
-    const said = r.answer?.trim() ? (await $.session.redact(r.answer.slice(0, 4000)).catch(() => '')).trim() : ''
-    const lines: OrbitLog[] = said ? [{ kind: 'say', text: said }] : []
-    if (said) outbox.push({ action: 'say', note: said })
-    for (const u of r.toolUses ?? []) {
+    const runs = r ? (await read($, view).catch(() => IDLE)).runs : []
+    const inline = runs.length === 1 && !runs[0]!.dispatched
+    if (!r || !runs.length || (inline && e.agentId !== undefined)) return r
+    const uses = r.toolUses ?? []
+    const owners = uses.map(u => {
+      if (inline) return runs[0]
+      const a = named(runs, JSON.stringify(u.input ?? {}))
+      if (a && e.agentId !== undefined) agentRun.set(e.agentId, a.runId)
+      return a
+    })
+    const mine = inline ? runs[0] : e.agentId !== undefined ? runs.find(a => a.runId === agentRun.get(e.agentId!)) : undefined
+    const lines = new Map<string, OrbitLog[]>()
+    const add = (a: OrbitRun, line: OrbitLog, step: Step) => { boxOf(a.runId).push(step); lines.set(a.runId, [...(lines.get(a.runId) ?? []), line]) }
+    const said = mine && r.answer?.trim() ? (await $.session.redact(r.answer.slice(0, 4000)).catch(() => '')).trim() : ''
+    if (mine && said) add(mine, { kind: 'say', text: said }, { action: 'say', note: said })
+    for (const [i, u] of uses.entries()) {
+      const a = owners[i] ?? mine
+      if (!a) continue
       const line = await $.session.redact(summarize(u.name, u.input, a.worktree)).catch(() => u.name)
-      outbox.push({ action: 'tool', params: { tool: u.name, summary: line } })
-      lines.push({ kind: 'tool', text: line })
+      add(a, { kind: 'tool', text: line }, { action: 'tool', params: { tool: u.name, summary: line } })
     }
-    trim()
-    if (lines.length) await update($, view, v => ({ ...v, active: v.active && lines.reduce((a, l) => withLog(l.kind === 'tool' ? { ...a, steps: a.steps + 1 } : a, l.kind, l.text), v.active) })).catch(() => undefined)
+    for (const id of lines.keys()) trim(boxOf(id))
+    if (lines.size) await update($, view, v => ({ ...v, runs: v.runs.map(a => (lines.get(a.runId) ?? []).reduce((x, l) => withLog(l.kind === 'tool' ? { ...x, steps: x.steps + 1 } : x, l.kind, l.text), a)) })).catch(() => undefined)
     return r
   })
 
-  // Token usage while a run is active, sent with complete (D2: record only).
+  // Token usage per run, sent with complete (D2: record only). Inline: every turn while it's held, as before.
+  // Dispatched: the turns of the subagent working it.
   on('turn.complete', async ($, e, next) => {
     if (e.turnId === heldTurn) heldTurn = null
-    if ((await read($, view)).active && e.usage) {
-      for (const [k, n] of Object.entries(e.usage)) if (typeof n === 'number') usage[k] = (usage[k] ?? 0) + n
+    const runs = (await read($, view)).runs
+    const agent = (e as any).agentId as string | undefined
+    const id = runs.length === 1 && !runs[0]!.dispatched ? runs[0]!.runId : agent !== undefined ? agentRun.get(agent) : undefined
+    if (id && e.usage) {
+      const u = usage.get(id) ?? {}
+      for (const [k, n] of Object.entries(e.usage)) if (typeof n === 'number') u[k] = (u[k] ?? 0) + n
+      usage.set(id, u)
     }
     return next(e)
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const v = await read($, view)
-    if (e.props.hasSurvey || !v.isPaired || !(v.isOn || v.active)) return next(e)
+    if (e.props.hasSurvey || !v.isPaired || !(v.isOn || v.runs.length)) return next(e)
     const { Box, Text } = $.ui.resolve(e)
-    const a = v.active
+    if (v.runs.length > 1) {
+      const mark = (a: OrbitRun) => a.review === 'waiting' ? ' ◆' : a.question ? ' ?' : ''
+      return (
+        <Box>
+          <Text color="yellow">☀ </Text>
+          <Text>{`${v.runs.length} runs · ${v.runs.map(a => `${a.key}${mark(a)}`).join(' ')}`}</Text>
+          <Text dimColor> · {v.queued} queued</Text>
+        </Box>
+      )
+    }
+    const a = v.runs[0]
     if (!a) {
       return (
         <Box>
@@ -616,11 +726,12 @@ export const register: Register = (on, options) => {
     const v = await read($, view)
     const n = await read($, tick)
     const heardLines = (await read($, roomlog)).slice(-5)
-    const a = v.active
+    const runs = v.runs
     const cols = e.props.bodyColumns ?? 60
-    const planet = a ? (a.review === 'waiting' ? 'magenta' : a.question ? 'red' : 'blue') : 'gray'
-    const rows = cols >= 44 ? orrery(Math.min(cols, 64), n, a ? { key: a.key, color: planet, blink: !!a.question } : null, Math.min(v.queued, 8)) : []
-    const tag = { tool: '›', say: '“', solar: '☀', note: '·' } as const
+    const planet = (a: OrbitRun) => a.review === 'waiting' ? 'magenta' : a.question ? 'red' : 'blue'
+    const rows = cols >= 44 ? orrery(Math.min(cols, 64), n, runs.map(a => ({ key: a.key, color: planet(a), blink: !!a.question })), Math.min(v.queued, 8)) : []
+    const logKeep = runs.length > 1 ? 2 : LOG_KEEP // several runs: the last couple of lines each
+    const mark = { tool: '›', say: '“', solar: '☀', note: '·' } as const
     const art = rows.length ? (
       <Box flexDirection="column" width={Math.min(cols, 64)}>
         {rows.map(segs => (
@@ -631,20 +742,24 @@ export const register: Register = (on, options) => {
     const details = (
       <Box flexDirection="column" paddingTop={1}>
         {!v.isPaired && <Text>Not paired. In Solar: Orbit → Connect Claude Code, then /orbit pair &lt;code&gt;</Text>}
-        {v.isPaired && !v.isOn && !a && <Text>Off in this session. /orbit on makes it a Solar worker.</Text>}
+        {v.isPaired && !v.isOn && !runs.length && <Text>Off in this session. /orbit on makes it a Solar worker.</Text>}
         {v.isPaired && <Text bold color="yellow">☀ {v.worker ?? 'Orbit worker'}</Text>}
         {v.isPaired && <Text dimColor>{v.isOnline ? '● online' : '○ offline'}{v.isPaused ? ' · paused' : ''} · {v.startMode} · {v.queued} queued · {v.done} done</Text>}
-        {v.isPaired && !a && <Text dimColor>{v.isPaused ? 'Paused. /orbit resume to take work.' : 'Waiting for a ticket from Solar.'}</Text>}
-        {a && <Text> </Text>}
-        {a && <Text bold>{a.key} {a.title.slice(0, 60)}</Text>}
-        {a && <Text color={planet}>{a.review === 'waiting' ? '◆ review waiting in Solar' : a.question ? `? ${a.question}` : `◐ working · ${a.steps} steps`}{a.review === 'approved' ? ' · review approved' : ''}</Text>}
-        {a?.log.map(l => <Text color={l.kind === 'solar' ? 'yellow' : undefined} dimColor={l.kind === 'tool' || l.kind === 'note'}>{tag[l.kind]} {l.text.slice(0, 90)}</Text>)}
+        {v.isPaired && !runs.length && <Text dimColor>{v.isPaused ? 'Paused. /orbit resume to take work.' : 'Waiting for a ticket from Solar.'}</Text>}
+        {runs.map(a => (
+          <Box flexDirection="column">
+            <Text> </Text>
+            <Text bold>{a.key} {a.title.slice(0, 60)}</Text>
+            <Text color={planet(a)}>{a.review === 'waiting' ? '◆ review waiting in Solar' : a.question ? `? ${a.question}` : `◐ working · ${a.steps} steps`}{a.review === 'approved' ? ' · review approved' : ''}</Text>
+            {a.log.slice(-logKeep).map(l => <Text color={l.kind === 'solar' ? 'yellow' : undefined} dimColor={l.kind === 'tool' || l.kind === 'note'}>{mark[l.kind]} {l.text.slice(0, 90)}</Text>)}
+          </Box>
+        ))}
         {v.error && <Text color="red">{v.error}</Text>}
         {heardLines.length > 0 && <Text> </Text>}
         {heardLines.length > 0 && <Text bold>Rooms</Text>}
         {heardLines.map(l => <Text color={l.mention ? 'yellow' : undefined} dimColor={!l.mention}>#{l.room} {l.who}: {l.text.slice(0, 80)}</Text>)}
         <Text> </Text>
-        <Text dimColor>/orbit park · /orbit pause · /orbit resume</Text>
+        <Text dimColor>{runs.length > 1 ? '/orbit park <key>' : '/orbit park'} · /orbit pause · /orbit resume</Text>
       </Box>
     )
     // Wide: the art and the details side by side. Narrow: details first, so they're never scrolled away.
@@ -657,10 +772,10 @@ export const register: Register = (on, options) => {
 type Seg = { t: string; c?: string; dim?: boolean }
 
 /**
- * The orrery: a sun whose rays turn each tick, the active ticket on the inner ring, queued tickets as
+ * The orrery: a sun whose rays turn each tick, the held tickets spaced around the inner ring, queued tickets as
  * dots on the outer ring. Drawn into a cell grid, then run-length grouped by colour into Text segments.
  */
-export function orrery(w: number, n: number, active: { key: string; color: string; blink: boolean } | null, queued: number): Seg[][] {
+export function orrery(w: number, n: number, planets: { key: string; color: string; blink: boolean }[], queued: number): Seg[][] {
   const h = 15, cx = Math.floor(w / 2), cy = 7, AX = 2.1, INNER = 4.6, OUTER = 6.4
   const g: [string, string | undefined, boolean][][] = Array.from({ length: h }, () => Array.from({ length: w }, () => [' ', undefined, false] as [string, string | undefined, boolean]))
   const put = (x: number, y: number, s: string, c?: string, dim = false) => {
@@ -674,17 +789,17 @@ export function orrery(w: number, n: number, active: { key: string; color: strin
     }
   }
   ring(OUTER, '·'); ring(INNER, '·')
-  const face = active ? (active.blink ? '?  ?' : '^  ^') : '-  -'
+  const face = planets.some(p => p.blink) ? '?  ?' : planets.length ? '^  ^' : '-  -'
   ;[" .-'''-. ", '/       \\', `| ${face}  |`, "\\  '-'  /", " '-...-' "].forEach((l, i) => put(cx - 4, cy - 2 + i, l, 'yellow'))
   const [up, side, fwd, back] = n % 2 ? ['/', '\\', '-', '|'] : ['|', '-', '/', '\\']
   put(cx, cy - 3, up, 'yellow'); put(cx, cy + 3, up, 'yellow'); put(cx - 6, cy, side, 'yellow'); put(cx + 6, cy, side, 'yellow')
   put(cx - 5, cy - 3, back, 'yellow'); put(cx + 5, cy - 3, fwd, 'yellow'); put(cx - 5, cy + 3, fwd, 'yellow'); put(cx + 5, cy + 3, back, 'yellow')
-  if (active) {
-    const t = n * 0.12
+  planets.forEach((p, i) => {
+    const t = n * 0.12 + (i * Math.PI * 2) / planets.length
     const x = Math.round(cx + Math.cos(t) * INNER * AX), y = Math.round(cy + Math.sin(t) * INNER)
-    put(x, y, active.blink && n % 2 ? ' ' : '●', active.color)
-    put(x > cx ? x + 2 : x - active.key.length - 1, y, active.key, active.color)
-  }
+    put(x, y, p.blink && n % 2 ? ' ' : '●', p.color)
+    put(x > cx ? x + 2 : x - p.key.length - 1, y, p.key, p.color)
+  })
   for (let i = 0; i < queued; i++) {
     const t = 3.4 + i * 0.45 + n * 0.02
     put(cx + Math.cos(t) * OUTER * AX, cy + Math.sin(t) * OUTER, 'o', 'cyan')

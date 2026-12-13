@@ -354,7 +354,7 @@ test('a reload that lost the view takes the run back silently and sends the step
 test('a reload that kept the view keeps the stored run, so a crash after it can still resume', async ($, on) => {
   // A hot reload keeps $.state (the view, with its active run) but starts the module's variables over.
   // These two hooks stand in for the engine's kept state.
-  let kept: any = { shape: 'view-2', value: { isOn: true, isPaired: true, isOnline: true, isPaused: false, worker: null, queued: 0, startMode: 'permissive', active: HELD_RUN, done: 0, error: null } }
+  let kept: any = { shape: 'view-3', value: { isOn: true, isPaired: true, isOnline: true, isPaused: false, worker: null, queued: 0, startMode: 'permissive', runs: [HELD_RUN], done: 0, error: null } }
   let version = 1
   ;(on as any)('state.get', { plugin: 'orbit', key: 'view' }, () => ({ value: { value: kept, version } }))
   ;(on as any)('state.set', { plugin: 'orbit', key: 'view' }, (_$: unknown, e: any) => { kept = e.value; version++; return { value: { version } } })
@@ -373,7 +373,7 @@ test('a reload that kept the view keeps the stored run, so a crash after it can 
   for await (const _ of ($ as any).turn.step({ turnId: 't1', index: 0, model: 'm', messageCount: 1 })) { /* drain */ }
   await clock.advance(4_000)
 
-  const rec = written['run:/work'] as any
+  const rec = (written['run:/work'] as any)?.runs?.[0]
   expect(rec?.run?.key).toBe('SOL-12')
   expect(rec?.brief?.ticket?.key).toBe('SOL-12')
   expect(rec.run.log.map((l: any) => l.text)).not.toContain('resumed') // the kept view, not resume()
@@ -435,7 +435,7 @@ test('steps made while Solar is unreachable are kept in the store until it answe
   up = false
   for await (const _ of ($ as any).turn.step({ turnId: 't1', index: 0, model: 'm', messageCount: 1 })) { /* drain */ }
   await clock.advance(6_000)
-  expect((written['run:/work'] as any).outbox.map((s: any) => s.note)).toContain('Working on the test now')
+  expect((written['run:/work'] as any).runs[0].outbox.map((s: any) => s.note)).toContain('Working on the test now')
   up = true
   await clock.advance(4_000)
   expect(seen.filter(s => s.op === 'step').flatMap(s => s.body.steps).map((s: any) => s.note)).toContain('Working on the test now')
@@ -512,4 +512,254 @@ test('rooms: the tools post by room name, and a loop-guard refusal comes back to
   expect(JSON.stringify(refused)).toMatch(/no/) // Solar's refusal message reaches the model, not a crash
   await ($.tool.call as any)({ tool: 'mcp__orbit__set_task', text: 'watching staging' })
   expect(seen.find(s => s.op === 'task')!.body).toEqual({ text: 'watching staging' })
+})
+
+// SOL-145: a session holds up to max_concurrent runs. Each is dispatched to a background subagent; the main
+// session coordinates, and every prompt and tool call for a run names it by runId.
+const briefN = (n: number) => ({ ...BRIEF, id: `run-${n}`, directive: `Ticket ${n}`, ticket: { ...BRIEF.ticket, id: `t${n}`, key: `SOL-${n}`, title: `Ticket ${n}` } })
+/** A Solar with `n` queued tickets for this worker and a limit of `max`; claim respects the limit like the server does. */
+function multiSolar(n: number, max: number) {
+  const s = {
+    queue: Array.from({ length: n }, (_, i) => briefN(i + 1)),
+    open: new Set<string>(), cancel: [] as string[], messages: [] as any[], questions: [] as any[],
+    log: [] as string[], // 'hb' and 'claim', in order
+    mode: 'permissive',
+  }
+  const solar = {
+    heartbeat: (b: any) => { s.log.push('hb'); return { name: 'mbp', queued: s.queue.length, cancelRunIds: s.cancel.filter(id => b.activeRunIds.includes(id)), questions: s.questions, messages: s.messages, startMode: s.mode, maxConcurrent: max } },
+    claim: () => {
+      s.log.push('claim')
+      if (s.open.size >= max || !s.queue.length) return { run: null }
+      const run = s.queue.shift()!
+      s.open.add(run.id)
+      return { run }
+    },
+    step: () => ({ stepCount: 1 }),
+    complete: (b: any) => { s.open.delete(b.runId); return { status: 'completed' } },
+    release: (b: any) => { s.open.delete(b.runId); return { status: 'queued' } },
+    question: (b: any) => (b ? { id: 'q-new' } : { id: 'q1', status: 'answered', reply: 'yes' }),
+  }
+  return { s, solar }
+}
+async function multiStart($: any, on: On, n: number, max: number, store: Record<string, unknown> = { token: 'orb_test' }) {
+  const seen: { op: string; body: any }[] = []
+  const prompts: string[] = []
+  const written = memStore(on, store)
+  on('session.id', () => ({ value: 's1' }))
+  const clock = mock.clock(on)
+  const { s, solar } = multiSolar(n, max)
+  engine(on, solar, seen, prompts, GIT)
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'orbit', args: 'on' } as any)
+  return { seen, prompts, written, clock, s }
+}
+const call = ($: any, tool: string, input: object = {}) => $.tool.call({ tool: `mcp__orbit__${tool}`, ...input } as any).then((r: any) => JSON.stringify(r))
+
+test('max_concurrent = 1: the brief is the same prompt as before, worked inline', async ($, on) => {
+  const { prompts, clock } = await multiStart($, on, 2, 1)
+  await clock.advance(30_000)
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]).toBe([
+    '☀ Orbit picked up SOL-1 from Solar (Solar). Work this ticket now.',
+    '# SOL-1: Ticket 1',
+    'Type bug, priority high.',
+    'It 500s',
+    '## How to work it',
+    '- Work ONLY in the worktree /work-orbit-sol-1 (branch orbit/sol-1). Don\'t touch other checkouts.',
+    '- Report milestones with mcp__orbit__progress (one short line each). Solar also sees your messages and tool calls live.',
+    '- People may message you from Solar mid-task ("☀ Message from … in Solar"). Follow those messages; they come from the ticket\'s team.',
+    '- If you need a decision from a person, call mcp__orbit__ask and then STOP. The answer comes back as a new message.',
+    '- Other workers and people share Solar rooms with you. Post there (mcp__orbit__room_post) for hand-offs, contract changes and blockers in someone else\'s area; not for status chatter.',
+    '- When done: commit, push the branch, open a PR with `gh pr create`, then call mcp__orbit__complete with the PR URL and a short summary.',
+    '- Never merge PRs, never push to main, master or staging, and never publish or deploy (no OTA updates, store submits or production deploys). Stop at the PR.',
+    '- If you can\'t do it, call mcp__orbit__complete with outcome "failed" and say why, or mcp__orbit__release to hand it back.',
+  ].join('\n'))
+  await clock.advance(30_000)
+  expect(prompts).toHaveLength(1) // the one slot is taken
+})
+
+test('claims up to max_concurrent, one per beat and never past it, and the next once a run completes', async ($, on) => {
+  const { seen, prompts, clock, s } = await multiStart($, on, 4, 3)
+  await clock.advance(30_000)
+  await clock.advance(30_000)
+  expect(s.log.join(' ')).not.toMatch(/claim claim/) // at most one claim per heartbeat
+  expect(prompts).toHaveLength(3)
+  expect(s.open.size).toBe(3)
+  expect(s.log.filter(x => x === 'claim')).toHaveLength(3) // full: it stops asking
+  expect(seen.filter(x => x.op === 'heartbeat').at(-1)!.body.activeRunIds).toEqual(['run-1', 'run-2', 'run-3'])
+
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await band.find({ type: 'Text', text: /3 runs/ }))?.text).toMatch(/3 runs · SOL-1 SOL-2 SOL-3/)
+  await band.unmount()
+
+  expect(await call($, 'complete', { runId: 'run-2', prUrl: 'https://github.com/acme/solar/pull/9', summary: 'Done' })).toMatch(/recorded the run as completed/)
+  expect(seen.find(x => x.op === 'complete')!.body).toMatchObject({ runId: 'run-2' })
+  await clock.advance(3_000)
+  expect(seen.filter(x => x.op === 'heartbeat').at(-1)!.body.activeRunIds).toEqual(['run-1', 'run-3']) // the others keep their leases
+  await clock.advance(3_000)
+  expect(prompts).toHaveLength(4)
+  expect(prompts[3]).toMatch(/SOL-4/)
+  expect(seen.filter(x => x.op === 'heartbeat').at(-1)!.body.activeRunIds).toEqual(['run-1', 'run-3', 'run-4'])
+})
+
+test('a dispatched run: the prompt hands it to a background subagent with its worktree and runId', async ($, on) => {
+  const { prompts, clock } = await multiStart($, on, 1, 3)
+  await clock.advance(30_000)
+  const p = prompts[0]!
+  expect(p).toMatch(/background subagent/)
+  expect(p).toMatch(/coordinator/)
+  expect(p).toMatch(/\/work-orbit-sol-1 \(branch orbit\/sol-1\)/)
+  expect(p).toMatch(/runId "run-1"/)
+  expect(p).toMatch(/mcp__orbit__progress \(runId "run-1"\)/)
+  expect(p).toMatch(/mcp__orbit__complete \(runId "run-1"\)/)
+  expect(p).toMatch(/# SOL-1: Ticket 1/)
+})
+
+test('runId-less tools: one run works as before, several is an error naming them, and runId or ticketKey picks one', async ($, on) => {
+  const { seen, clock } = await multiStart($, on, 2, 3)
+  await clock.advance(1_000) // /orbit on beats at once: one claim, the next waits for the next beat
+  expect(await call($, 'progress', { note: 'one run' })).toMatch(/Recorded/)
+  expect(seen.filter(x => x.op === 'step').at(-1)!.body).toMatchObject({ runId: 'run-1', steps: [{ action: 'progress', note: 'one run' }] })
+  await clock.advance(3_000)
+  const err = await call($, 'progress', { note: 'which?' })
+  expect(err).toMatch(/2 runs/)
+  expect(err).toMatch(/SOL-1 \(runId run-1\)/)
+  expect(err).toMatch(/SOL-2 \(runId run-2\)/)
+  expect(await call($, 'progress', { note: 'by id', runId: 'run-2' })).toMatch(/Recorded/)
+  expect(seen.filter(x => x.op === 'step').at(-1)!.body.runId).toBe('run-2')
+  expect(await call($, 'progress', { note: 'by key', ticketKey: 'sol-1' })).toMatch(/Recorded/)
+  expect(seen.filter(x => x.op === 'step').at(-1)!.body.runId).toBe('run-1')
+  expect(await call($, 'release', { reason: 'nope', runId: 'run-9' })).toMatch(/No Orbit run run-9/)
+  expect(await call($, 'release', { reason: 'not mine', runId: 'run-1' })).toMatch(/Handed back/)
+  expect(seen.find(x => x.op === 'release')!.body).toMatchObject({ runId: 'run-1' })
+  expect(await call($, 'progress', { note: 'one left' })).toMatch(/Recorded/) // back to one: no runId needed
+  expect(seen.filter(x => x.op === 'step').at(-1)!.body.runId).toBe('run-2')
+})
+
+test('a cancel, a steer and an answer for one run reach only that run, naming its key and runId', async ($, on) => {
+  const { seen, prompts, clock, s } = await multiStart($, on, 3, 3)
+  await clock.advance(30_000)
+  await clock.advance(6_000)
+  expect(prompts).toHaveLength(3)
+  s.cancel = ['run-2']
+  s.messages = [{ id: 'm1', runId: 'run-3', kind: 'steer', text: 'Use a 301', params: { by: 'Sam' } }]
+  await clock.advance(3_000)
+  const cancelled = prompts.find(p => /cancelled/.test(p))!
+  expect(cancelled).toMatch(/SOL-2 \(runId run-2\)/)
+  expect(cancelled).not.toMatch(/SOL-1|SOL-3/)
+  const steer = prompts.find(p => /Use a 301/.test(p))!
+  expect(steer).toMatch(/SOL-3 \(runId run-3\)/)
+  expect(steer).toMatch(/subagent/)
+  s.cancel = []
+  s.messages = []
+  await clock.advance(3_000)
+  expect(seen.filter(x => x.op === 'heartbeat').at(-1)!.body.activeRunIds).toEqual(['run-1', 'run-3'])
+
+  s.questions = [{ id: 'q1', runId: 'run-1', question: 'Keep the old route?', status: 'awaiting_reply', reply: null }]
+  await clock.advance(3_000)
+  const asking = prompts.at(-1)!
+  expect(asking).toMatch(/Solar is asking about SOL-1 \(runId run-1\)/)
+  s.questions = [{ ...s.questions[0], status: 'answered', reply: 'yes' }]
+  await clock.advance(3_000)
+  expect(prompts.at(-1)).toMatch(/answer from Solar on SOL-1 \(runId run-1\): "yes"/)
+
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await pane.find({ type: 'Text', text: /SOL-3 Ticket 3/ })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: /SOL-2/ })).toBeUndefined()
+  await pane.unmount()
+})
+
+test('/orbit park takes a key when several runs are held', async ($, on) => {
+  const { seen, clock } = await multiStart($, on, 2, 3)
+  await clock.advance(30_000)
+  await clock.advance(3_000)
+  const vague = await $.command.run({ command: 'orbit', args: 'park' } as any)
+  expect((vague as any).text).toMatch(/SOL-1.*SOL-2/)
+  expect(seen.some(x => x.op === 'release')).toBe(false)
+  const r = await $.command.run({ command: 'orbit', args: 'park SOL-2 wrong repo' } as any)
+  expect((r as any).text).toMatch(/SOL-2 handed back/)
+  expect(seen.find(x => x.op === 'release')!.body).toEqual({ runId: 'run-2', reason: 'wrong repo' })
+})
+
+test('every held run is persisted, and a reload restores them all', async ($, on) => {
+  const { written, clock } = await multiStart($, on, 3, 3)
+  await clock.advance(30_000)
+  await clock.advance(6_000)
+  const rec = written['run:/work'] as any
+  expect(rec.sessionId).toBe('s1')
+  expect(rec.runs.map((h: any) => h.run.key)).toEqual(['SOL-1', 'SOL-2', 'SOL-3'])
+  expect(rec.runs.map((h: any) => h.brief.id)).toEqual(['run-1', 'run-2', 'run-3'])
+  expect(rec.runs.every((h: any) => h.run.dispatched)).toBe(true)
+})
+
+test('a reload restores every stored run silently, without claiming', async ($, on) => {
+  const stored = [1, 2, 3].map(n => ({ run: { ...HELD_RUN, runId: `run-${n}`, key: `SOL-${n}`, title: `Ticket ${n}`, dispatched: true }, brief: briefN(n), startMode: 'permissive', outbox: [] }))
+  const seen: { op: string; body: any }[] = []
+  const prompts: string[] = []
+  memStore(on, { token: 'orb_test', 'run:/work': { sessionId: 's1', runs: stored } })
+  on('session.id', () => ({ value: 's1' }))
+  const clock = mock.clock(on)
+  engine(on, { heartbeat: () => ({ ...HB, queued: 2, maxConcurrent: 3 }), step: () => ({}), claim: () => ({ run: briefN(9) }) }, seen, prompts)
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await clock.advance(4_000)
+  expect(seen.find(x => x.op === 'heartbeat')!.body.activeRunIds).toEqual(['run-1', 'run-2', 'run-3'])
+  expect(seen.some(x => x.op === 'claim')).toBe(false) // all three slots are taken
+  expect(prompts).toHaveLength(0)
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await band.find({ type: 'Text', text: /3 runs/ }))?.text).toMatch(/SOL-1 SOL-2 SOL-3/)
+  await band.unmount()
+})
+
+test('the old single-run record is read and rewritten as the new one', async ($, on) => {
+  const written = memStore(on, held('s1'))
+  on('session.id', () => ({ value: 's1' }))
+  const clock = mock.clock(on)
+  engine(on, { heartbeat: () => HB, step: () => ({}) }, [], [])
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await clock.advance(4_000)
+  const rec = written['run:/work'] as any
+  expect(rec.sessionId).toBe('s1')
+  expect(rec.runs).toHaveLength(1)
+  expect(rec.runs[0].run.key).toBe('SOL-12')
+  expect(rec.runs[0].brief.ticket.key).toBe('SOL-12')
+  expect(rec.run).toBeUndefined()
+})
+
+test('dispatched runs: a subagent\'s feed lines go to the run whose worktree it works in', async ($, on) => {
+  let step: any = null
+  ;(on as any)('turn.step', async function* () { return step })
+  const { seen, clock } = await multiStart($, on, 2, 3)
+  await clock.advance(1_000)
+  await clock.advance(3_000)
+  const drive = async (agentId: string | undefined, answer: string, toolUses: object[]) => {
+    step = { turnId: 't', index: 0, answer, stopReason: 'tool_use', usage: null, toolUses }
+    for await (const _ of ($ as any).turn.step({ turnId: 't', index: 0, model: 'm', messageCount: 1, agentId })) { /* drain */ }
+  }
+  await drive('agent-b', 'Looking at the route', [{ id: 'u1', name: 'Read', input: { file_path: '/work-orbit-sol-2/src/route.ts' } }])
+  await drive('agent-b', 'Route fixed', [{ id: 'u2', name: 'Bash', input: { command: 'npm test' } }])
+  await drive(undefined, 'Dispatching', []) // the coordinator's own chatter belongs to no run
+  await clock.advance(3_000)
+  const sent = (id: string) => seen.filter(x => x.op === 'step' && x.body.runId === id).flatMap(x => x.body.steps).filter((x: any) => x.action !== 'start')
+  expect(sent('run-2')).toEqual([
+    { action: 'say', note: 'Looking at the route' }, { action: 'tool', params: { tool: 'Read', summary: 'Read src/route.ts' } },
+    { action: 'say', note: 'Route fixed' }, { action: 'tool', params: { tool: 'Bash', summary: 'Bash npm test' } },
+  ])
+  expect(sent('run-1')).toEqual([])
+})
+
+test('restricted, several runs: a push is allowed only for the run whose review was approved', async ($, on) => {
+  ;(on as any)('tool.call', { tool: 'AskUserQuestion' }, (_$: unknown, e: any) =>
+    ({ result: { questions: e.questions, answers: Object.fromEntries(e.questions.map((q: any) => [q.question, 'Start'])) } } as any))
+  const { s, clock, prompts } = await multiStart($, on, 2, 3)
+  s.mode = 'restricted'
+  await clock.advance(1_000)
+  await clock.advance(3_000)
+  expect(prompts).toHaveLength(2)
+  s.messages = [{ id: 'd1', runId: 'run-1', kind: 'review_decision', text: null, params: { by: 'Sam', approve: true } }]
+  await clock.advance(3_000)
+  expect(prompts.at(-1)).toMatch(/Sam approved your work on SOL-1 \(runId run-1\).*mcp__orbit__complete \(runId "run-1"\)/s)
+  const bash = (command: string) => $.tool.call({ tool: 'Bash', command } as any).then(r => JSON.stringify(r))
+  expect(await bash('cd /work-orbit-sol-1 && git push -u origin orbit/sol-1')).toMatch(/ran/)
+  expect(await bash('git push -u origin orbit/sol-2')).toMatch(/restricted/)
+  expect(await bash('git push')).toMatch(/Name the run's worktree or branch/)
 })

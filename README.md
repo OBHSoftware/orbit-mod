@@ -49,10 +49,15 @@ switch Orbit on in it.
 
    Solar puts a run back in the worker's queue when no session has checked in for it for 3 minutes. When it
    is claimed again, the existing worktree and its commits are reused.
+8. Several at once: with the worker's concurrency limit (Orbit page, 1–5) above 1, the session claims one
+   more ticket per check-in until it holds that many. Each gets its own worktree, and the brief tells the session
+   to hand it to a background subagent and coordinate. Every tool call and every message from Solar names
+   the run by `runId`. With one run held, the tools work without it. With a limit of 1 nothing changes:
+   the ticket is worked in the main conversation.
 
 Always, during a run: merging PRs, pushes to main, master or staging, OTA updates, store submits and production deploys are refused.
 
-`/orbit park [reason]` hands the current ticket back and pauses, `/orbit pause` stops new claims,
+`/orbit park [key] [reason]` hands a ticket back and pauses (the key picks one when several are held), `/orbit pause` stops new claims,
 `/orbit resume` restarts them, `/orbit unpair` forgets the token, and `/orbit` opens the ☀ pane.
 
 ## Develop
