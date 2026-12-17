@@ -155,7 +155,7 @@
 "GET /api/orbit?op=room.thread ?messageId?&projectId?&roomId? — Orbit → {parent, replies, tickets, prs}",
 "GET /api/orbit?op=room.person ?id?&projectId?&roomId?&type? — Orbit → {id, type, name, role, email, online, task, note, run, activity}",
 "GET /api/orbit?op=room.members ?projectId?&roomId? — Orbit",
-"POST /api/orbit?op=room.post ?projectId? — Orbit — body {roomId?, body?, replyTo?, ticketId?} → {id, hop, mentions}",
+"POST /api/orbit?op=room.post ?projectId? — Orbit — body {roomId?, body?, replyTo?, ticketId?} → {note, id, hop, mentions}",
 "GET /api/orbit?op=room.questions ?projectId? — Orbit",
 "POST /api/orbit?op=room.upload ?projectId? — Orbit — body {roomId?, fileName?, mimeType?, fileData?} → {url, fileName, mimeType, size}",
 "POST /api/orbit?op=room.create ?projectId? — Orbit — body {name?, projectId?} → {id, name}",
