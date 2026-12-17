@@ -157,6 +157,7 @@
 "GET /api/orbit?op=room.members ?projectId?&roomId? — Orbit",
 "POST /api/orbit?op=room.post ?projectId? — Orbit — body {roomId?, body?, replyTo?, ticketId?} → {id, hop, mentions}",
 "GET /api/orbit?op=room.questions ?projectId? — Orbit",
+"POST /api/orbit?op=room.upload ?projectId? — Orbit — body {roomId?, fileName?, mimeType?, fileData?} → {url, fileName, mimeType, size}",
 "POST /api/orbit?op=room.create ?projectId? — Orbit — body {name?, projectId?} → {id, name}",
 "POST /api/orbit?op=room.add ?projectId? — Orbit — body {roomId?, userId?, workerId?} → {ok}",
 "POST /api/orbit?op=room.remove ?projectId? — Orbit — body {roomId?, userId?, workerId?} → {ok}",
