@@ -179,7 +179,7 @@
 "POST /api/orbit?op=agent-token ?projectId? — Orbit → {token, expiresIn, perms}",
 "GET /api/orbit?op=question ?id?&projectId? — Orbit → {id, status, reply}",
 "POST /api/orbit?op=question ?projectId? — Orbit — body {context?, options?, question?, runId?} → {id}",
-"POST /api/orbit?op=heartbeat ?projectId? — Orbit — body {ackIds?, activeRunIds?, meta?, roomAckIds?} → {name, queued, cancelRunIds, questions, messages, rooms, startMode, maxConcurrent}",
+"POST /api/orbit?op=heartbeat ?projectId? — Orbit — body {ackIds?, activeRunIds?, meta?, roomAckIds?} → {name, queued, cancelRunIds, questions, messages, rooms, startMode, maxConcurrent, ownerName}",
 "POST /api/orbit?op=task ?projectId? — Orbit — body {text?} → {ok}",
 "POST /api/orbit?op=claim ?projectId? — Orbit → {run}",
 "POST /api/orbit?op=step ?projectId? — Orbit — body {runId?, steps?} → {stepCount}",

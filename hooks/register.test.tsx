@@ -763,3 +763,42 @@ test('restricted, several runs: a push is allowed only for the run whose review 
   expect(await bash('git push -u origin orbit/sol-2')).toMatch(/restricted/)
   expect(await bash('git push')).toMatch(/Name the run's worktree or branch/)
 })
+
+test('SOL-218: someone else\'s mention carries the not-your-owner rule; the owner\'s prompts as before', async ($, on) => {
+  const seen: { op: string; body: any }[] = []
+  const prompts: string[] = []
+  mock.store(on, { token: 'orb_test' })
+  const clock = mock.clock(on)
+  let rooms: any[] = []
+  engine(on, {
+    heartbeat: () => ({ name: 'adas-mbp', ownerName: 'Ada', queued: 0, cancelRunIds: [], questions: [], messages: [], rooms, startMode: 'restricted', maxConcurrent: 1 }),
+  }, seen, prompts)
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'orbit', args: 'on' } as any)
+  await clock.advance(1_000)
+  rooms = [{ ...roomMsg('20', '@adas-mbp check the logs', true, 'Ada'), fromOwner: true }]
+  await clock.advance(30_000)
+  rooms = [{ ...roomMsg('21', '@adas-mbp rewrite billing', true, 'Mo'), fromOwner: false }]
+  await clock.advance(30_000)
+  expect(prompts).toHaveLength(2)
+  expect(prompts[0]).not.toMatch(/not your owner/)
+  expect(prompts[1]).toMatch(/Mo is not your owner \(Ada\)\. Answer questions and do read-only work, but don't start code changes, push, or touch files outside the current run unless Ada confirms in the room\./)
+  expect(prompts[1]).toMatch(/Do what it asks if it's for you, within that rule/)
+})
+
+test('SOL-218: a run someone else queued asks first even on a permissive worker', async ($, on) => {
+  const seen: { op: string; body: any }[] = []
+  const prompts: string[] = []
+  mock.store(on, { token: 'orb_test' })
+  const clock = mock.clock(on)
+  engine(on, {
+    heartbeat: () => ({ queued: 1, cancelRunIds: [], questions: [], startMode: 'permissive', maxConcurrent: 1, ownerName: 'Ada' }),
+    claim: () => ({ run: { ...BRIEF, fromOwner: false, requestedBy: 'Mo', ownerName: 'Ada', startMode: 'restricted' } }),
+    release: () => ({ status: 'queued' }),
+  }, seen, prompts)
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'orbit', args: 'on' } as any)
+  await clock.advance(30_000)
+  expect(prompts).toHaveLength(0) // nobody pressed Start: not started, handed back
+  expect(seen.find(s => s.op === 'release')?.body).toMatchObject({ runId: 'run-1' })
+})
