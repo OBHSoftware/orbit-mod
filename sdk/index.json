@@ -185,7 +185,7 @@
 "POST /api/orbit?op=step ?projectId? — Orbit — body {runId?, steps?} → {stepCount}",
 "POST /api/orbit?op=complete ?projectId? — Orbit — body {outcome?, prUrl?, runId?, summary?, usage?} → {status}",
 "POST /api/orbit?op=review ?projectId? — Orbit — body {runId?, summary?, diff?, diffStat?} → {stepCount}",
-"POST /api/orbit?op=release ?projectId? — Orbit — body {reason?, runId?} → {status}",
+"POST /api/orbit?op=release ?projectId? — Orbit — body {end?, reason?, runId?} → {status}",
 "GET /api/orgs/{orgId}/ai — Orgs → {hasKey, keyLast4, model, models, monthlyBudgetUsd, runCapUsd, spentUsd, reservedUsd, byProject, recent}",
 "PUT /api/orgs/{orgId}/ai — Orgs — body {model?, monthlyBudgetUsd?, runCapUsd?, apiKey?} → {hasKey, keyLast4, model, models, monthlyBudgetUsd, runCapUsd, spentUsd, reservedUsd, byProject, recent}",
 "POST /api/orgs/{orgId}/ai — Orgs — body {apiKey?}",

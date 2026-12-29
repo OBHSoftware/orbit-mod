@@ -60,6 +60,22 @@ Always, during a run: merging PRs, pushes to main, master or staging, OTA update
 `/orbit park [key] [reason]` hands a ticket back and pauses (the key picks one when several are held), `/orbit pause` stops new claims,
 `/orbit resume` restarts them, `/orbit unpair` forgets the token, and `/orbit` opens the ☀ pane.
 
+## On a server, with nobody at the keyboard
+
+Start the session with `ORBIT_UNATTENDED=1` in its environment. Only a session started that way changes; every other
+session on the machine behaves as above. Pair once first, in a session under the same user (`/orbit pair <code>`). Then:
+
+- it is a worker from the start, with no `/orbit on`;
+- on a restricted worker "Start SOL-12?" is asked in Solar, in the project's room, with Start and Hand back buttons. Only the
+  worker's owner or an org admin can answer it, and nothing reaches the model until they do. Hand back cancels the run, so
+  the worker doesn't claim it again; reassign the ticket to queue it again. The open question takes up one of the worker's slots;
+- after a restart or reboot, a session started in the same folder takes its runs back without asking, and keeps trying
+  until it can reach Solar.
+
+Claude Code's own permission prompts still wait at the terminal, and Solar can't see them. Start the session with
+`--permission-mode auto`; with `acceptEdits` it stops at its first shell command. Use a separate, unprivileged user.
+Run one unattended session per folder.
+
 ## The Solar agent
 
 On a paired machine (Orbit on or off) the mod adds a `solar` subagent. Hand it a Solar task in plain words

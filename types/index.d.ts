@@ -18,6 +18,8 @@ export type OrbitRun = {
   log: OrbitLog[]
   /** Handed to a background subagent (max_concurrent > 1, SOL-145); false: worked inline in the main conversation. */
   dispatched?: boolean
+  /** Unattended and restricted: claimed, but waiting for its owner's Start in Solar. Nothing has been sent to the model. */
+  awaitingStart?: boolean
 }
 
 export type OrbitView = {

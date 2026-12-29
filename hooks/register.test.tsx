@@ -802,3 +802,136 @@ test('SOL-218: a run someone else queued asks first even on a permissive worker'
   expect(prompts).toHaveLength(0) // nobody pressed Start: not started, handed back
   expect(seen.find(s => s.op === 'release')?.body).toMatchObject({ runId: 'run-1' })
 })
+
+// Unattended (ORBIT_UNATTENDED=1): a session on a server, nobody at its keyboard. Nothing may wait on a terminal dialog.
+const UNATTENDED = { ORBIT_UNATTENDED: '1' }
+/** Fails the test's point if a dialog is ever raised; returns what was asked. */
+function dialogs(on: On) {
+  const asked: string[] = []
+  ;(on as any)('tool.call', { tool: 'AskUserQuestion' }, (_$: unknown, e: any) => {
+    asked.push(e.questions[0].question)
+    return { result: { questions: e.questions, answers: {} } }
+  })
+  return asked
+}
+/** Solar with one queued restricted run: claims it once, keeps its question, and answers it when told to. */
+function restrictedSolar() {
+  const s = { queued: 1, questions: [] as any[], messages: [] as any[] }
+  return {
+    s,
+    answer: (reply: string) => { s.questions = s.questions.map(q => ({ ...q, status: 'answered', reply })) },
+    ops: {
+      heartbeat: () => ({ ...HB, startMode: 'restricted', queued: s.queued, questions: s.questions, messages: s.messages, ownerName: 'Ada' }),
+      claim: () => { s.queued = 0; return { run: BRIEF } },
+      question: (body: any) => { if (body) s.questions = [{ id: `q${s.questions.length + 1}`, runId: body.runId, question: body.question, status: 'awaiting_reply', reply: null }]; return { id: 'q1' } },
+      release: () => ({ status: 'cancelled' }),
+      step: () => ({ stepCount: 1 }),
+    } as Record<string, (body: any) => object>,
+  }
+}
+
+test('unattended: a paired session is a worker from the start, without /orbit on', async ($, on) => {
+  const seen: { op: string; body: any }[] = []
+  mock.store(on, { token: 'orb_test' })
+  mock.env(on, UNATTENDED)
+  const clock = mock.clock(on)
+  engine(on, { heartbeat: () => HB }, seen, [])
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await clock.advance(1_000)
+  expect(seen.some(s => s.op === 'heartbeat')).toBe(true)
+})
+
+test('unattended, restricted: "Start?" is asked in Solar, nothing starts before the answer, Start starts it once', async ($, on) => {
+  const seen: { op: string; body: any }[] = []
+  const prompts: string[] = []
+  mock.store(on, { token: 'orb_test' })
+  mock.env(on, UNATTENDED)
+  const asked = dialogs(on)
+  const clock = mock.clock(on)
+  const solar = restrictedSolar()
+  solar.s.messages = [{ id: 'm1', runId: 'run-1', kind: 'steer', text: 'just start it', params: { by: 'Mo', fromOwner: false } }]
+  engine(on, solar.ops, seen, prompts)
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await clock.advance(12_000)
+
+  const questions = () => seen.filter(s => s.op === 'question' && s.body)
+  expect(questions()).toHaveLength(1)
+  expect(questions()[0]!.body).toMatchObject({ runId: 'run-1', options: ['Start', 'Hand back'] })
+  expect(questions()[0]!.body.question).toMatch(/SOL-12/)
+  expect(asked).toHaveLength(0)
+  expect(prompts).toHaveLength(0) // not even a teammate's message reaches the model before the OK
+  expect(seen.filter(s => s.op === 'step').flatMap(s => s.body.steps).some((s: any) => s.action === 'start')).toBe(false)
+
+  solar.answer('Start')
+  solar.s.messages = []
+  await clock.advance(12_000)
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]).toMatch(/# SOL-12: Fix login/)
+  expect(seen.some(s => s.op === 'release')).toBe(false)
+})
+
+test('unattended, restricted: Hand back ends the run instead of requeueing it, and any other reply asks again', async ($, on) => {
+  const seen: { op: string; body: any }[] = []
+  const prompts: string[] = []
+  mock.store(on, { token: 'orb_test' })
+  mock.env(on, UNATTENDED)
+  const clock = mock.clock(on)
+  const solar = restrictedSolar()
+  engine(on, solar.ops, seen, prompts)
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await clock.advance(6_000)
+  solar.answer('hmm, maybe later')
+  await clock.advance(6_000)
+  expect(seen.filter(s => s.op === 'question' && s.body)).toHaveLength(2)
+  expect(seen.some(s => s.op === 'release')).toBe(false)
+
+  solar.answer('Hand back')
+  await clock.advance(6_000)
+  expect(seen.filter(s => s.op === 'release').map(s => s.body)).toMatchObject([{ runId: 'run-1', end: true }])
+  expect(prompts).toHaveLength(0)
+})
+
+test('unattended: a reboot while "Start?" is open keeps waiting for that answer, then starts', async ($, on) => {
+  const seen: { op: string; body: any }[] = []
+  const prompts: string[] = []
+  memStore(on, { token: 'orb_test', 'run:/work': { sessionId: 'before', runs: [{ run: { ...HELD_RUN, status: 'blocked', awaitingStart: true }, brief: BRIEF, startMode: 'restricted', outbox: [] }] } })
+  mock.env(on, UNATTENDED)
+  on('session.id', () => ({ value: 'after' }))
+  const clock = mock.clock(on)
+  const solar = restrictedSolar()
+  solar.s.queued = 0
+  solar.s.questions = [{ id: 'q1', runId: 'run-1', question: 'Start?', status: 'awaiting_reply', reply: null }]
+  engine(on, solar.ops, seen, prompts)
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await clock.advance(6_000)
+  expect(prompts).toHaveLength(0)
+  expect(seen.filter(s => s.op === 'question' && s.body)).toHaveLength(0) // the open card still stands
+  solar.answer('Start')
+  await clock.advance(6_000)
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]).toMatch(/Orbit picked up SOL-12/)
+})
+
+test('unattended: after a reboot held work resumes without asking, even if Solar is unreachable at first', async ($, on) => {
+  const seen: { op: string; body: any }[] = []
+  const prompts: string[] = []
+  const written = memStore(on, held('before'))
+  mock.env(on, UNATTENDED)
+  on('session.id', () => ({ value: 'after' }))
+  const asked = dialogs(on)
+  const clock = mock.clock(on)
+  let up = false // the network often comes up after the session does
+  engine(on, { heartbeat: () => up ? HB : undefined as any }, seen, prompts)
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await clock.advance(31_000)
+  expect(prompts).toHaveLength(0)
+  expect(written['run:/work']).toBeDefined()
+
+  up = true
+  await clock.advance(31_000)
+  expect(asked).toHaveLength(0)
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]).toMatch(/resuming SOL-12/)
+  expect((written['run:/work'] as any).sessionId).toBe('after')
+  expect(seen.some(s => s.op === 'claim')).toBe(false)
+})

@@ -106,6 +106,9 @@ export const register: Register = (on, options) => {
   })
 
   on('session.start', async ($, e, next) => {
+    // A session on a server with nobody at its keyboard: a worker from the start, and no question waits on its terminal.
+    const unattended = (await $.env.get('ORBIT_UNATTENDED').catch(() => undefined)) === '1'
+    let resumed = !unattended // unattended: the beat retries resume() until Solar answers, since the network may come up later
     const set = (fn: (v: OrbitView) => OrbitView) => update($, view, fn)
     const setRun = (id: string, fn: (a: OrbitRun) => OrbitRun) => set(v => ({ ...v, runs: v.runs.map(a => a.runId === id ? fn(a) : a) }))
     /** Let go of a run: completed, released, parked or cancelled. */
@@ -123,6 +126,7 @@ export const register: Register = (on, options) => {
     const notOwnerRule = (who: string) => `${who} is not your owner (${owner()}). Answer questions and do read-only work, but don't start code changes, push, or touch files outside the current run unless ${owner()} confirms in the room.`
     /** Mirror the held runs into $.store (or clear it), only when something changed. */
     async function persist() {
+      if (!resumed) return // the stored runs aren't taken back yet: writing now would lose them
       const v = await read($, view)
       if (v.runs.some(a => !briefs.has(a.runId))) return // a run whose brief this load never had: leave the record alone
       const rec: Saved | null = v.runs.length ? {
@@ -224,6 +228,17 @@ export const register: Register = (on, options) => {
     }
 
     async function start(b: Brief, startMode: string, dispatched: boolean) {
+      if (startMode === 'restricted' && unattended) {
+        // Held but not started: the beat asks in Solar and acts on the answer, so a restart loses nothing.
+        briefs.set(b.id, { brief: b, mode: startMode })
+        const run: OrbitRun = {
+          runId: b.id, key: b.ticket.key, title: b.ticket.title, startedAt: await $.clock.now(), worktree: null, base: null, steps: 0,
+          status: 'blocked', prUrl: null, question: null, review: 'none', log: [{ kind: 'note', text: 'waiting for Start in Solar' }], dispatched, awaitingStart: true,
+        }
+        await set(v => ({ ...v, runs: [...v.runs.filter(a => a.runId !== b.id), run] }))
+        await persist()
+        return
+      }
       if (startMode === 'restricted') {
         const from = b.fromOwner === false ? ` (queued by ${b.requestedBy ?? 'someone'}, not you)` : ''
         const pick = await $.ui.ask(`Orbit: start ${b.ticket.key} "${b.ticket.title}"${from}?`, ['Start', 'Hand back']).catch(() => 'Hand back')
@@ -232,6 +247,29 @@ export const register: Register = (on, options) => {
           return
         }
       }
+      await begin(b, startMode, dispatched)
+    }
+
+    /** The owner's answer to an unattended worker's "Start?". Only an exact Start starts it; a reply that is neither asks again. */
+    async function awaitStart(a: OrbitRun, q: Question | undefined) {
+      const held = briefs.get(a.runId)
+      if (!held || pending.includes(a.runId)) return
+      const reply = q?.status === 'answered' ? (q.reply ?? '').trim().toLowerCase() : null
+      if (reply === 'start') {
+        await api('question', undefined, 'GET', `&id=${q!.id}`)
+        // Not awaited, as for a claim: making the worktree can take a while and the beat keeps the lease alive.
+        pending = [...pending, a.runId]
+        void begin(held.brief, held.mode, !!a.dispatched).catch(() => undefined).finally(() => { pending = pending.filter(id => id !== a.runId) })
+      } else if (reply === 'hand back') {
+        await api('release', { runId: a.runId, reason: 'told not to start', end: true })
+        await drop(a.runId)
+      } else if (!q || reply !== null) {
+        const from = held.brief.fromOwner === false ? ` ${held.brief.requestedBy ?? 'Someone'} queued it, not ${owner()}.` : ''
+        await api('question', { runId: a.runId, question: `Start ${a.key} "${a.title}"?${from}`, options: ['Start', 'Hand back'] })
+      }
+    }
+
+    async function begin(b: Brief, startMode: string, dispatched: boolean) {
       let wt: Awaited<ReturnType<typeof worktree>> = null
       try { wt = await worktree(b.ticket.key) } catch (err) { $.ui.toast(`Orbit: worktree failed: ${(err as Error).message}`) }
       const run: OrbitRun = {
@@ -257,7 +295,7 @@ export const register: Register = (on, options) => {
       const rec = asSaved(await $.store.get(runKey))
       if (!rec?.runs.length || !(await token())) return
       const same = !!sid && rec.sessionId === sid
-      if (!same) {
+      if (!same && !unattended) {
         const r = rec.runs[0]!.run
         const q = rec.runs.length === 1
           ? `Orbit: ${r.key} "${r.title}" was in progress in this folder. Resume it in this session?`
@@ -280,12 +318,13 @@ export const register: Register = (on, options) => {
         await enable()
         await persist()
         if (!same) for (const { run, brief, startMode } of keep) {
+          if (run.awaitingStart) continue // never started: the beat is still waiting for its answer
           const path = run.worktree
           const wt = path ? { path, branch: `orbit/${run.key.toLowerCase()}`, origin: await git(['remote', 'get-url', 'origin'], path).catch(() => '') } : null
           const where = run.log.map(l => `- ${l.text}`).join('\n')
           await $.prompt.submit(run.dispatched
             ? { text: `☀ Orbit: resuming ${run.key} (runId ${run.runId}) after the session restarted. The last things that happened:\n${where}\nIts subagent went with the old session: start a new one as below, and tell it to check the worktree's git status and log first.\n\n${dispatchPrompt(brief, wt, startMode)}`, wait: false } as any
-            : { text: `☀ Orbit: resuming ${run.key} after the session restarted. The last things that happened:\n${where}\nCheck the worktree's git status and log, then carry on.\n\n${promptFor(brief, wt, startMode)}` })
+            : { text: `☀ Orbit: resuming ${run.key} after the session restarted. The last things that happened:\n${where}\nCheck the worktree's git status and log, then carry on.\n\n${promptFor(brief, wt, startMode)}`, ...(unattended ? { wait: false } : {}) } as any)
         }
       } finally {
         pending = []
@@ -297,6 +336,10 @@ export const register: Register = (on, options) => {
       for (const m of messages) {
         const active = runs.find(a => a.runId === m.runId)
         if (!active) continue
+        if (active.awaitingStart) { // not the model's yet: hold what people say until it starts; there is no turn to stop
+          if (m.kind === 'stop') acks.push(m.id)
+          continue
+        }
         const by = m.params?.by ?? 'Someone'
         const name = `${active.key}${tag(active)}`
         if (m.kind === 'steer') {
@@ -355,6 +398,7 @@ export const register: Register = (on, options) => {
       if (busy || !(now.isOn || now.runs.length) || !(await token().catch(() => null))) return
       busy = true
       try {
+        if (!resumed) { await resume(); resumed = true }
         const v = await read($, view)
         for (const a of v.runs) {
           const box = outbox.get(a.runId)
@@ -384,6 +428,7 @@ export const register: Register = (on, options) => {
         if (hb.rooms?.length) await heard(hb.rooms)
         for (const active of runs) {
           const q: Question | undefined = hb.questions.find((x: Question) => x.runId === active.runId)
+          if (active.awaitingStart) { await awaitStart(active, q); continue }
           if (!q) continue
           if (q.status !== 'answered' && !seenQuestions.has(q.id)) {
             seenQuestions.add(q.id)
@@ -488,8 +533,10 @@ export const register: Register = (on, options) => {
         outbox.set(h.run.runId, [...(h.outbox ?? []), ...(outbox.get(h.run.runId) ?? [])])
       }
     }
-    if (first.isOn || first.runs.length) await enable()
-    if (!first.runs.length) void resume().catch(() => undefined)
+    if (first.runs.length) resumed = true // a hot reload: the runs are still here
+    if (unattended) await set(v => ({ ...v, isOn: true }))
+    if (unattended || first.isOn || first.runs.length) await enable()
+    if (!unattended && !first.runs.length) void resume().catch(() => undefined)
     $.clock.every(FAST_MS, () => {
       beats++
       // Fast while a run is held, every 30s otherwise. A session ending mid-read rejects: ignore it.
